@@ -1,0 +1,166 @@
+"""Run the real Pages demo in Chromium and compare its predictions with ORT."""
+import argparse
+import hashlib
+from pathlib import Path
+from urllib.parse import urlparse
+
+import numpy as np
+from playwright.sync_api import expect, sync_playwright
+
+from model_zoo import MODELS
+from oracle import reference
+
+ROOT = Path(__file__).resolve().parents[1] / "docs"
+MODEL = ROOT / "demo" / "mnist-12.onnx"
+PAGES = "https://spinualexandru.github.io/onnxrt-blood/"
+
+
+def local(route):
+    # Exercise relative URLs under a repository subpath without a web server.
+    relative = urlparse(route.request.url).path.removeprefix("/onnxrt-blood/")
+    file = (ROOT / (relative or "index.html")).resolve()
+    if not file.is_relative_to(ROOT) or not file.is_file():
+        route.fulfill(status=404, body="Missing asset")
+    else:
+        route.fulfill(path=file)
+
+
+def check_scores(page, digit):
+    expect(page.locator("#digit")).to_have_text(str(digit))
+    expect(page.locator(".winner span:first-child")).to_have_text(str(digit))
+    # Observe the real worker messages without replacing any computation.
+    result = page.evaluate("window.prediction")
+    pixels = np.array(result["input"], dtype=np.float32).reshape(1, 1, 28, 28)
+    assert 0 <= pixels.min() < pixels.max() <= 1.00001
+    logits, = reference(MODEL, [pixels])
+    scores = np.exp(logits[0] - logits.max())
+    scores /= scores.sum()
+    assert int(np.argmax(scores)) == result["digit"] == digit
+    np.testing.assert_allclose(result["scores"], scores, atol=1e-5, rtol=1e-4)
+    assert result["ms"] >= 0
+
+
+def observe(page):
+    page.add_init_script("""
+        const Worker = window.Worker;
+        window.Worker = class extends Worker {
+          constructor(...args) {
+            super(...args);
+            this.addEventListener("message", ({data}) => {
+              if (data.scores) window.prediction = {
+                digit: data.digit, ms: data.ms,
+                input: this.input, scores: Array.from(data.scores)
+              };
+            });
+          }
+          postMessage(data, ...args) {
+            this.input = Array.from(data.pixels);
+            super.postMessage(data, ...args);
+          }
+        };
+    """)
+
+
+def verify(browser, live):
+    ctx = browser.new_context(viewport={"width": 1366, "height": 768})
+    if not live:
+        ctx.route("**/*", local)
+    errors, requests = [], []
+    ctx.on("request", lambda r: requests.append((r.method, r.url)))
+    page = ctx.new_page()
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    observe(page)
+    page.goto(PAGES)
+    check_scores(page, 6)
+    page.evaluate("document.fonts.ready")
+    assert page.evaluate("document.querySelector('.art img').naturalWidth > 0")
+    assert all(method == "GET" and url.startswith(PAGES) for method, url in requests), requests
+    count = len(requests)
+    for digit in range(10):
+        page.get_by_role("button", name=f"Try {digit}").click()
+        check_scores(page, digit)
+    print("All ten drawings and their probability vectors match ONNX Runtime")
+    page.locator("#pixels").click()
+    expect(page.locator(".resolution")).to_be_visible()
+    pad = page.locator("#pad").bounding_box()
+    x, y = pad["x"] + pad["width"] / 2, pad["y"]
+    page.mouse.move(x, y + pad["height"] * 0.18)
+    page.mouse.down()
+    page.mouse.move(x, y + pad["height"] * 0.82, steps=12)
+    page.mouse.up()
+    expect(page.locator("#draw")).to_have_attribute("aria-pressed", "true")
+    check_scores(page, 1)
+    page.locator("#undo-stroke").click()
+    expect(page.locator("#digit")).to_have_text("–")
+    page.keyboard.press("2")
+    check_scores(page, 2)
+    page.locator("#clear").click()
+    expect(page.locator(".guide")).to_be_visible()
+    expect(page.locator(".winner")).to_have_count(0)
+    page.locator("#about").click()
+    expect(page.locator("dialog")).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(page.locator("dialog")).to_be_hidden()
+    assert len(requests) == count, requests[count:]
+    assert not errors, errors
+    link = page.locator("figcaption a")
+    assert link.get_attribute("download") is not None
+    if live:
+        # Chromium downloads bypass the local request interceptor.
+        with page.expect_download() as downloading:
+            link.click()
+        payload = downloading.value.path().read_bytes()
+    else:
+        payload = bytes(link.evaluate("async a => Array.from(new Uint8Array(await (await fetch(a.href)).arrayBuffer()))"))
+    assert payload == MODEL.read_bytes()
+    print("Freehand input, undo, keyboard, clear, dialog and model link passed")
+    ctx.close()
+
+    mobile = browser.new_context(viewport={"width": 390, "height": 844}, has_touch=True, is_mobile=True)
+    if not live:
+        mobile.route("**/*", local)
+    page = mobile.new_page()
+    observe(page)
+    page.goto(PAGES)
+    check_scores(page, 6)
+    touch = mobile.new_cdp_session(page)
+    pad = page.locator("#pad").bounding_box()
+    for i in range(11):
+        point = {"x": pad["x"] + pad["width"] / 2, "y": pad["y"] + pad["height"] * (.2 + .06 * i)}
+        touch.send("Input.dispatchTouchEvent", {"type": "touchMove" if i else "touchStart", "touchPoints": [point]})
+    touch.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+    check_scores(page, 1)
+    page.locator("#clear").tap()
+    expect(page.locator("#digit")).to_have_text("–")
+    for width in [320, 390, 768, 1024, 1440]:
+        page.set_viewport_size({"width": width, "height": 844})
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), width
+    print("Touch input and responsive layout passed")
+    mobile.close()
+
+
+def retry(browser):
+    context = browser.new_context()
+    context.route("**/*", local)
+    context.route("**/mnist-12.onnx", lambda r: r.fulfill(status=503, body="offline"), times=1)
+    page = context.new_page()
+    page.goto(PAGES)
+    expect(page.locator("#failure")).to_be_visible()
+    page.locator("#retry").click()
+    expect(page.locator("#digit")).to_have_text("6")
+    expect(page.locator("#failure")).to_be_hidden()
+    print("Recovery from a failed model download passed")
+    context.close()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--live", action="store_true", help="check the public GitHub Pages deployment")
+    args = parser.parse_args()
+    assert hashlib.sha256(MODEL.read_bytes()).hexdigest() == MODELS["mnist/model/mnist-12.onnx"]
+    with sync_playwright() as playwright:
+        chromium = playwright.chromium.launch()
+        verify(chromium, args.live)
+        if not args.live:
+            retry(chromium)
+        chromium.close()

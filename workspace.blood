@@ -1,1 +1,1 @@
-Workspace { members: [".", "native", "vulkan"], toolchain: "0.0.22" }
+Workspace { members: [".", "native", "vulkan", "browser"], toolchain: "0.0.22" }

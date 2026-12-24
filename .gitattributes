@@ -1,3 +1,6 @@
 * text=auto eol=lf
 *.onnx binary
 *.pb binary
+*.wasm binary
+*.webp binary
+*.woff2 binary

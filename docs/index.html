@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#090909">
+  <meta name="description" content="Draw a digit and see a neural network read it. The MNIST model runs entirely in your browser with onnxrt-blood and WebAssembly.">
+  <title>ONNXRT-BLOOD — Handwritten digits</title>
+  <link rel="icon" type="image/svg+xml" href="./demo/drop.svg">
+  <link rel="preload" href="./demo/fonts/anton.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="./demo/fonts/openmono-kinky-400.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="./demo/style.css">
+  <script type="module" src="./demo/app.js"></script>
+</head>
+<body>
+  <svg xmlns="http://www.w3.org/2000/svg" class="defs" aria-hidden="true">
+    <defs>
+      <filter id="press" x="-4%" y="-8%" width="108%" height="116%" color-interpolation-filters="sRGB">
+        <feTurbulence type="fractalNoise" baseFrequency=".095 .32" numOctaves="2" seed="3" result="fibers"/>
+        <feDisplacementMap in="SourceGraphic" in2="fibers" scale=".95" xChannelSelector="R" yChannelSelector="G"/>
+      </filter>
+      <filter id="ink" x="-4%" y="-8%" width="108%" height="116%" color-interpolation-filters="sRGB">
+        <feTurbulence type="fractalNoise" baseFrequency=".17 .64" numOctaves="3" seed="12" result="fibers"/>
+        <feDisplacementMap in="SourceGraphic" in2="fibers" scale="2" xChannelSelector="R" yChannelSelector="G"/>
+      </filter>
+      <symbol id="arrow" viewBox="0 0 16 16"><path d="M3 13 13 3M4 3h9v9"/></symbol>
+      <symbol id="download" viewBox="0 0 18 18"><path d="M9 2v10m-4-4 4 4 4-4M3 12v4h12v-4"/></symbol>
+      <symbol id="cross" viewBox="0 0 16 16"><path d="m3 3 10 10M13 3 3 13"/></symbol>
+      <symbol id="undo" viewBox="0 0 20 20"><path d="m7 4-5 5 5 5m-5-5h10a6 6 0 0 1 6 6v1"/></symbol>
+      <symbol id="eraser" viewBox="0 0 20 20"><path d="M10 17H7l-6-6 10-10 8 8-8 8H9m-4-10 8 8m-3 2h9"/></symbol>
+      <symbol id="lock" viewBox="0 0 18 18"><path d="M3 8h12v8H3ZM5.5 8V5a3.5 3.5 0 0 1 7 0v3M9 11v2"/></symbol>
+      <symbol id="drop" viewBox="0 0 34 48"><path d="M15.4 1.5Q17 -1.3 18.6 1.5L31.5 22.4A17 17 0 1 1 2.5 22.4Z"/></symbol>
+    </defs>
+  </svg>
+
+  <main>
+    <header>
+      <h1><svg aria-hidden="true"><use href="#drop"/></svg>ONNXRT-BLOOD</h1>
+      <nav aria-label="About">
+        <button id="about" aria-haspopup="dialog">how it works <span aria-hidden="true">+</span></button>
+        <a href="https://github.com/spinualexandru/onnxrt-blood">GitHub <svg class="icon"><use href="#arrow"/></svg></a>
+      </nav>
+      <p class="intro">draw a digit <mark>0–9</mark> or try an example.<br>
+        the <mark>MNIST</mark> model runs in your browser.</p>
+    </header>
+
+    <noscript>Enable JavaScript to run the Blood WebAssembly demo.</noscript>
+    <div id="failure" role="alert" hidden>
+      <span id="error-message"></span> <button id="retry">retry</button>
+    </div>
+
+    <div class="bench">
+      <section class="input" aria-label="Drawing pad">
+        <div class="toolbar">
+          <div class="views" role="group" aria-label="Drawing view">
+            <button id="draw" aria-pressed="true" aria-controls="pad">Draw</button>
+            <button id="pixels" aria-pressed="false" aria-controls="pad" title="See the 28 × 28 input to the model">Pixels</button>
+          </div>
+          <div class="actions">
+            <button id="undo-stroke" disabled title="Undo the last stroke (Ctrl or ⌘ + Z)"><svg class="icon"><use href="#undo"/></svg>undo</button>
+            <button id="clear" title="Clear the pad"><svg class="icon"><use href="#eraser"/></svg>clear</button>
+          </div>
+        </div>
+        <div class="paper">
+          <canvas id="pad" width="896" height="896" role="img" aria-label="Draw one digit here with a mouse, pen or finger. You can also pick an example below."></canvas>
+          <span class="guide" hidden>draw here</span>
+          <span class="resolution" hidden>28 × 28</span>
+          <span class="cursor" hidden></span>
+          <i></i><i></i><i></i><i></i>
+        </div>
+        <div class="samples">
+          <span>examples</span>
+          <div role="group" aria-label="Choose a handwritten example" id="examples"></div>
+        </div>
+      </section>
+
+      <figure class="network">
+        <div class="art">
+          <canvas id="signals" aria-hidden="true"></canvas>
+          <img src="./demo/brain.webp" width="800" height="600" alt="">
+          <svg class="nodes" viewBox="0 0 240 180" aria-hidden="true">
+            <path d="m30 94 33-38 37 37 28-68 24 48 30-13 30 39-41 13-19-39-52 20-70 1m33-38 65-31 54 35M100 93l71 19" />
+            <g><circle cx="30" cy="94" r="3"/><circle cx="63" cy="56" r="4"/><circle cx="100" cy="93" r="3.5"/>
+              <circle cx="128" cy="25" r="3.3"/><circle cx="152" cy="73" r="4"/>
+              <circle cx="182" cy="60" r="3"/><circle cx="212" cy="99" r="3.4"/><circle cx="171" cy="112" r="3"/></g>
+          </svg>
+        </div>
+        <figcaption>
+          <a href="./demo/mnist-12.onnx" download aria-label="Download the MNIST-12 ONNX model" title="Download the model (26 KB)">mnist-12.onnx <svg class="icon"><use href="#download"/></svg></a>
+        </figcaption>
+      </figure>
+
+      <section class="output" aria-labelledby="out-title">
+        <div class="toolbar">
+          <h2 id="out-title">Prediction</h2>
+          <span id="status" role="status">loading</span>
+        </div>
+        <div class="summary">
+          <div class="digit" id="digit">–</div>
+          <dl>
+            <div><dt>confidence</dt><dd id="confidence">–</dd></div>
+            <div><dt>inference</dt><dd id="time">–</dd></div>
+          </dl>
+        </div>
+        <div class="bars" id="scores" role="list" aria-label="Probability for each digit"></div>
+        <p id="announcement" class="sr" aria-live="polite" aria-atomic="true"></p>
+      </section>
+    </div>
+
+    <footer>
+      <span>built with <a href="https://blood-lang.org/">Blood <svg class="icon"><use href="#arrow"/></svg></a> <span class="separator">/</span> WebAssembly</span>
+      <span><svg class="icon"><use href="#lock"/></svg>your drawing stays on this device</span>
+    </footer>
+  </main>
+
+  <dialog id="details" aria-labelledby="dialog-title">
+    <div class="toolbar">
+      <h2 id="dialog-title">How it works</h2>
+      <button id="close" aria-label="Close" autofocus><svg class="icon"><use href="#cross"/></svg></button>
+    </div>
+    <p>Draw one digit at a time. Your first stroke replaces the example. Choose <mark>PIXELS</mark> to see the centered 28 × 28 grayscale image the model receives.</p>
+    <p>A small convolutional network trained on handwritten digits scores the ten possible answers. The bars show these scores as percentages. Even a confident guess can be wrong, especially on letters or doodles.</p>
+    <p>The Blood runtime loads the ONNX model and runs it in a WebAssembly worker on your device. Inference time measures the local Blood call, including model loading, after the files have downloaded.</p>
+    <div class="links">
+      <a href="https://github.com/onnx/models/tree/main/validated/vision/classification/mnist">MNIST model <svg class="icon"><use href="#arrow"/></svg></a>
+      <a href="https://github.com/spinualexandru/onnxrt-blood/tree/main/browser">Blood source <svg class="icon"><use href="#arrow"/></svg></a>
+      <a href="./demo/mnist-12.onnx" download>download <svg class="icon"><use href="#download"/></svg></a>
+      <a href="./demo/notices.txt">credits</a>
+    </div>
+  </dialog>
+</body>
+</html>

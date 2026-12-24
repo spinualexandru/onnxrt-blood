@@ -34,6 +34,20 @@ models: $(BIN)
 	$(PYTHON) tests/model_zoo.py
 	$(PYTHON) tests/reference.py --optimized --threads $(THREADS) $(if $(NCHWC_BLOCK),--nchwc-block $(NCHWC_BLOCK)) $(BIN) .blood/models/mnist-12*.onnx .blood/models/mobilenetv2-12*.onnx .blood/models/squeezenet1.1-7.onnx
 
+# Static GitHub Pages demo. Blood needs Clang with a WebAssembly backend
+# and wasm-ld (or the absolute path to the linker in BLOOD_WASM_LD).
+BROWSER_PYTHON := uv run --no-project --python 3.12 --with-requirements tests/requirements.txt --with playwright==1.66.1 python
+.PHONY: web test-browser test-pages
+web:
+	$(BLOOD) build digit --target wasm32-unknown-unknown --emit cdylib --opt s -o docs/demo/onnxrt.wasm
+	chmod 644 docs/demo/onnxrt.wasm
+
+test-browser:
+	$(BROWSER_PYTHON) tests/browser.py
+
+test-pages:
+	$(BROWSER_PYTHON) tests/browser.py --live
+
 # Optional Linux C ABI. Fetch only the two pinned public API headers.
 ORT_HEADERS := build/ort_headers
 ORT_INCLUDE_URL := https://raw.githubusercontent.com/microsoft/onnxruntime/v1.24.4/include/onnxruntime/core/session

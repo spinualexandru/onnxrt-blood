@@ -1,0 +1,35 @@
+/// Browser entry point for the single-image MNIST model. The host owns the
+/// three nonoverlapping buffers. No filesystem, network or scheduler needed.
+namespace digit
+
+@export("classify")
+pub fn classify(model: [u8], pixels: [f32], mut scores: [f32]) -> i32 {
+    if pixels.len() != 784 || scores.len() != 10 { return -1 }
+    predict(model, pixels, mut scores) catch {
+        onnxrt.Error { .. } => -2,
+    }
+}
+
+priv fn predict(model: [u8], pixels: [f32], mut scores: [f32]) -> i32 fails { onnxrt.Error } {
+    let session = onnxrt.InferenceSession.from_bytes(model)?
+    if session.inputs().len() != 1 || session.outputs().len() != 1 { return -3 }
+    let feeds: Map<str, onnxrt.Tensor> = Map.new()
+    feeds.insert(session.inputs()[0].name.clone(), onnxrt.Tensor.from_f32([1, 1, 28, 28], pixels)?)
+    let results = session.run(move feeds)?
+    let .Some(out) = results.get_view(session.outputs()[0].name) else { return -4 }
+    let logits = out.floats()
+    if logits.len() != 10 { return -4 }
+    let best: u64 = 0
+    for j in 0..10 {
+        if !logits[j].is_finite() { return -5 }
+        if logits[j] > logits[best] { best = j }
+    }
+    let sum: f64 = 0.0
+    for j in 0..10 {
+        let v = (logits[j] - logits[best]).exp()
+        scores[j] = v.to_f32()
+        sum += v
+    }
+    for j in 0..10 { scores[j] = (scores[j].to_f64() / sum).to_f32() }
+    best.to_i32()
+}

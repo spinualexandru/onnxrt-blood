@@ -77,6 +77,7 @@ make verify
 - `make models` downloads five Model Zoo files, verifies their [digests](../tests/model_zoo.py) and checks each original plus the two extended exports. Use `make models THREADS=4 NCHWC_BLOCK=16` to include fully optimized exports on a machine that produces 16-channel blocks. Substitute 8 when appropriate. The weights remain separate from the distribution.
 - `make test-client` installs the current Git commit into a separate Blood application and runs the classifier with no dependency capability grants. This check uses the committed package and needs a local Git checkout.
 - `make test-native` tests the [Linux C adapter](NATIVE.md) against the v1.24.4 headers for API version 24, including four concurrent callers sharing a session, an 8,192-row parallel batch, reusable bindings, caller-provided buffers and recovery from invalid inputs.
+- `make test-browser` uses headless Chromium to compare all ten example drawings and their probability vectors with Microsoft's CPU provider. It also checks freehand and touch input, the pixel view, undo, clear and retry. The [browser package](../browser/README.md) includes setup and live deployment checks.
 - `make test-vulkan` checks all 12 supported float32 operations against Microsoft CPU results and verifies the dispatch count. Tests used Mesa lavapipe on llvmpipe. No physical GPU was available.
 
 [Back to the quickstart](../README.md) · [Operator compatibility](OPERATORS.md)

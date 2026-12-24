@@ -1,0 +1,8 @@
+Package {
+    name: "digit"
+    deps: [Dep { name: "onnxrt", source: .Path { path: ".." } }]
+    ffi: Ffi {
+        symbols: ["classify"]
+        common: Link { ld_flags: ["--export-memory"] }
+    }
+}
