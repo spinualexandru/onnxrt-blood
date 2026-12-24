@@ -2,6 +2,19 @@ namespace onnxrt
 
 @derive(Copy)
 priv enum Kernel {
+    Custom
+    Gradient
+    Optimizer
+    Call
+    Container
+    Text
+    Image
+    MaxRoi
+    MLFeatures
+    LinearModel
+    Tree
+    Forest
+    Svm
     Roi
     Fourier
     Window
@@ -14,6 +27,9 @@ priv enum Kernel {
     Reverse
     Determinant
     Einsum
+    Transformer
+    MsAttention
+    Layout
     FusedLinear
     FusedGelu
     SkipNorm
@@ -49,7 +65,7 @@ priv enum Kernel {
     Lp
     Channel
     Layer
-    Dropout
+    Random
     Pool
     Conv
     Slice
@@ -77,6 +93,35 @@ priv enum Kernel {
 // and the maximum output count. Optional holes use ONNX's empty string.
 priv fn signature(op: str) -> (Kernel, u64, u64, u64) fails { Error } {
     match op {
+        "ai.onnx.preview.training.Gradient" => (.Gradient, 1, std.u64.MAX, std.u64.MAX),
+        "ai.onnx.preview.training.Momentum" | "ai.onnx.preview.training.Adagrad" |
+        "ai.onnx.preview.training.Adam" => (.Optimizer, 5, std.u64.MAX, std.u64.MAX),
+        "ImageDecoder" => (.Image, 1, 1, 1),
+        "MaxRoiPool" => (.MaxRoi, 2, 2, 1),
+        "ai.onnx.ml.TreeEnsembleClassifier" => (.Forest, 1, 1, 2),
+        "ai.onnx.ml.TreeEnsembleRegressor" => (.Forest, 1, 1, 1),
+        "ai.onnx.ml.SVMClassifier" => (.Svm, 1, 1, 2),
+        "ai.onnx.ml.SVMRegressor" => (.Svm, 1, 1, 1),
+        "ai.onnx.ml.TreeEnsemble" => (.Tree, 1, 1, 1),
+        "ai.onnx.ml.LinearRegressor" => (.LinearModel, 1, 1, 1),
+        "ai.onnx.ml.LinearClassifier" => (.LinearModel, 1, 1, 2),
+        "ai.onnx.ml.ArrayFeatureExtractor" => (.MLFeatures, 2, 2, 1),
+        "ai.onnx.ml.FeatureVectorizer" => (.MLFeatures, 1, std.u64.MAX, 1),
+        "ai.onnx.ml.Binarizer" | "ai.onnx.ml.LabelEncoder" | "ai.onnx.ml.OneHotEncoder" |
+        "ai.onnx.ml.CategoryMapper" | "ai.onnx.ml.Normalizer" | "ai.onnx.ml.Imputer" |
+        "ai.onnx.ml.Scaler" | "ai.onnx.ml.ZipMap" | "ai.onnx.ml.CastMap" |
+        "ai.onnx.ml.DictVectorizer" => (.MLFeatures, 1, 1, 1),
+        "StringConcat" => (.Text, 2, 2, 1),
+        "StringSplit" => (.Text, 1, 1, 2),
+        "RegexFullMatch" | "StringNormalizer" | "TfIdfVectorizer" => (.Text, 1, 1, 1),
+        "SequenceEmpty" => (.Container, 0, 0, 1),
+        "SequenceConstruct" => (.Container, 1, std.u64.MAX, 1),
+        "SequenceInsert" => (.Container, 2, 3, 1),
+        "SequenceErase" | "SplitToSequence" => (.Container, 1, 2, 1),
+        "SequenceAt" => (.Container, 2, 2, 1),
+        "SequenceLength" | "ConcatFromSequence" | "OptionalGetElement" => (.Container, 1, 1, 1),
+        "Optional" | "OptionalHasElement" => (.Container, 0, 1, 1),
+        "SequenceMap" => (.Container, 1, std.u64.MAX, std.u64.MAX),
         "RoiAlign" => (.Roi, 3, 3, 1),
         "DeformConv" => (.Conv, 3, 5, 1),
         "DFT" => (.Fourier, 1, 3, 1),
@@ -91,7 +136,19 @@ priv fn signature(op: str) -> (Kernel, u64, u64, u64) fails { Error } {
         "ReverseSequence" => (.Reverse, 2, 2, 1),
         "Det" => (.Determinant, 1, 1, 1),
         "Einsum" => (.Einsum, 1, std.u64.MAX, 1),
-        "com.microsoft.FusedConv" => (.FusedLinear, 2, 4, 1),
+        "com.microsoft.Attention" => (.MsAttention, 2, 7, 2),
+        "com.microsoft.MultiHeadAttention" => (.MsAttention, 1, 10, 4),
+        "com.microsoft.QAttention" => (.MsAttention, 5, 9, 2),
+        "com.microsoft.EmbedLayerNormalization" => (.Transformer, 1, 9, 3),
+        "com.microsoft.GemmFastGelu" => (.Transformer, 2, 3, 1),
+        "com.microsoft.BiasSoftmax" | "com.microsoft.BiasSplitGelu" => (.Transformer, 2, 2, 1),
+        "com.microsoft.MatMulNBits" => (.Transformer, 3, 6, 1),
+        "com.microsoft.nchwc.ReorderInput" | "com.microsoft.nchwc.ReorderOutput" |
+        "com.microsoft.nchwc.AveragePool" | "com.microsoft.nchwc.GlobalAveragePool" |
+        "com.microsoft.nchwc.MaxPool" | "com.microsoft.nchwc.GlobalMaxPool" |
+        "com.microsoft.NhwcMaxPool" => (.Layout, 1, 1, 1),
+        "com.microsoft.QLinearConv" => (.Quantized, 8, 9, 1),
+        "com.microsoft.nchwc.Conv" | "com.microsoft.FusedConv" => (.FusedLinear, 2, 4, 1),
         "com.microsoft.FusedGemm" => (.FusedLinear, 2, 3, 1),
         "com.microsoft.FusedMatMul" => (.Matrix, 2, 2, 1),
         "com.microsoft.Gelu" | "com.microsoft.QuickGelu" => (.FusedGelu, 1, 1, 1),
@@ -141,11 +198,13 @@ priv fn signature(op: str) -> (Kernel, u64, u64, u64) fails { Error } {
         "SoftmaxCrossEntropyLoss" => (.Loss, 2, 3, 2),
         "LRN" => (.Lrn, 1, 1, 1),
         "LpNormalization" => (.Lp, 1, 1, 1),
-        "BatchNormalization" => (.Channel, 5, 5, 1),
+        "BatchNormalization" => (.Channel, 5, 5, 5),
         "InstanceNormalization" | "GroupNormalization" => (.Channel, 3, 3, 1),
         "LayerNormalization" => (.Layer, 2, 3, 3),
         "RMSNormalization" => (.Layer, 2, 2, 1),
-        "Dropout" => (.Dropout, 1, 3, 2),
+        "RandomUniform" | "RandomNormal" => (.Random, 0, 0, 1),
+        "Bernoulli" | "RandomUniformLike" | "RandomNormalLike" | "Multinomial" => (.Random, 1, 1, 1),
+        "Dropout" => (.Random, 1, 3, 2),
         "MaxPool" => (.Pool, 1, 1, 2),
         "AveragePool" | "LpPool" | "GlobalAveragePool" | "GlobalMaxPool" | "GlobalLpPool" => (.Pool, 1, 1, 1),
         "Conv" | "ConvTranspose" => (.Conv, 2, 3, 1),
@@ -196,9 +255,10 @@ priv fn validate_node(n: Node) -> Kernel fails { Error } {
     }
     let mandatory = if kind is .Concat | .Variadic | .ScanBody | .Einsum { n.sources.len() } else { required }
     for j in 0..mandatory {
+        if j == 0 && n.op == "Scan" && n.version == 8 { continue }
         if n.sources[j] == 0 { fail problem("${n.op} missing required input $j") }
     }
-    if n.targets.is_empty() || n.targets.len() > outputs || (n.targets[0] == 0 && !(kind is .Recurrent)) {
+    if n.targets.is_empty() || n.targets.len() > outputs || (n.targets[0] == 0 && !(kind is .Recurrent | .Gradient)) {
         fail problem("invalid ${n.op} output list")
     }
     if kind is .Recurrent {
@@ -216,8 +276,30 @@ priv fn validate_node(n: Node) -> Kernel fails { Error } {
     kind
 }
 
-priv fn dispatch(n: Node, a: Vec<view Tensor>) -> Vec<Tensor> fails { Error } {
+priv fn dispatch(n: Node, a: Vec<view Tensor>, mut streams: Streams) -> Vec<Tensor> needs { ExecutionProvider, TraceClock, CpuSchedule } fails { Error } {
+    if !(n.kernel is .MLFeatures | .Call | .Container | .Identity | .LoopBody | .ScanBody | .IfBranch) {
+        for j in 0..n.sources.len() {
+            if !(a[j].kind is .Dense) { fail problem("expected dense tensor at input $j") }
+            if a[j].dtype.is_complex() && !(n.kernel is .Shape | .Reshape | .Transpose | .Slice | .Concat |
+                .Split | .Expand | .Where | .Gather | .Reverse | .Compress | .Space) {
+                fail problem("unsupported complex operand at input $j")
+            }
+            if a[j].dtype is .String && !string_operand(n, j) {
+                fail problem("unexpected string tensor at input $j")
+            }
+        }
+    }
     match n.kernel {
+        .Call => invoke(n, a, n.bodies[0], [a[j].to_owned() for j in 0..n.inputs.len()], mut streams)?,
+        .Container => container_op(n, a, mut streams)?,
+        .Text => text_op(n, a)?,
+        .Svm => svm(n, a[0])?,
+        .Forest => forest(n, a[0])?,
+        .Tree => [tree_ensemble(n, a[0])?],
+        .LinearModel => linear_model(n, a[0])?,
+        .Image => [image_decoder(n, a[0])?],
+        .MaxRoi => [max_roi(n, a[0], a[1])?],
+        .MLFeatures => [ml_feature(n, a)?],
         .Roi => [roi_align(n, a)?],
         .Fourier => [fourier(n, a)?],
         .Window => [cosine_window(n, a[0])?],
@@ -230,14 +312,17 @@ priv fn dispatch(n: Node, a: Vec<view Tensor>) -> Vec<Tensor> fails { Error } {
         .Reverse => [reverse_sequence(n, a[0], a[1])?],
         .Determinant => [determinant(a[0])?],
         .Einsum => [einsum(n, a)?],
+        .Transformer => fused_transformer(n, a)?,
+        .MsAttention => ms_attention(n, a)?,
+        .Layout => [nchwc(n, a[0])?],
         .FusedLinear => [fused_linear(n, a)?],
         .FusedGelu => [fused_gelu(n, a)?],
         .FusedQuantized => [fused_quantized(n, a)?],
         .SkipNorm => skip_norm(n, a)?,
         .Contrib => [contrib(n, a)?],
-        .ScanBody => scan_body(n, a)?,
-        .LoopBody => loop_body(n, a)?,
-        .IfBranch => branch(n, a)?,
+        .ScanBody => scan_body(n, a, mut streams)?,
+        .LoopBody => loop_body(n, a, mut streams)?,
+        .IfBranch => branch(n, a, mut streams)?,
         .Recurrent => recurrent(n, a)?,
         .Nms => [nms(n, a)?],
         .Affine => [affine_grid(n, a[0], a[1])?],
@@ -263,9 +348,12 @@ priv fn dispatch(n: Node, a: Vec<view Tensor>) -> Vec<Tensor> fails { Error } {
         .Loss => loss(n, a)?,
         .Lrn => [lrn(n, a[0])?],
         .Lp => [lp_norm(n, a[0])?],
-        .Channel => [channel_norm(n, a)?],
+        .Channel => normalize_channels(n, a)?,
+        .Custom => fail problem("no execution provider handled '${n.op}'"),
+        .Gradient => fail problem("Gradient requires a compiled graph"),
+        .Optimizer => optimizer(n, a)?,
         .Layer => layer_norm(n, a)?,
-        .Dropout => dropout(n, a)?,
+        .Random => stochastic(n, a, mut streams)?,
         .Pool => pool(n, a[0])?,
         .Conv => [convolution(n, a)?],
         .Slice => [slice_tensor(n, a)?],

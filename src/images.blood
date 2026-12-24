@@ -1,0 +1,144 @@
+namespace onnxrt
+
+priv fn image_decoder(n: Node, x: Tensor) -> Tensor fails { Error } {
+    if !(x.dtype is .UInt8) || x.dims.len() != 1 { fail problem("expected a byte vector") }
+    let format = text_attr(n, "pixel_format", "RGB")
+    if format != "RGB" && format != "BGR" && format != "Grayscale" { fail problem("invalid pixel format") }
+    let bytes: Vec<u8> = [v.to_u8() for v in x.i]
+    let gray = format == "Grayscale"
+    let channels: u64 = if gray { 1 } else { 3 }
+    let img = if bytes.len() >= 12 && (std.bytes.load_u32_be(bytes, 4) == 0x6a502020 ||
+        std.bytes.load_u32_be(bytes, 0) == 0xff4fff51) {
+        jp2_decode(bytes)?
+    } else if bytes.len() > 4 && ((bytes[0] == 73 && bytes[1] == 73) || (bytes[0] == 77 && bytes[1] == 77)) {
+        tiff_decode(bytes) catch { Error { .. } => return zeros(.UInt8, [0, 0, channels])? }
+    } else {
+        image.decode(bytes, image.Caps.default()) catch {
+            image.Error.Malformed => return zeros(.UInt8, [0, 0, channels])?,
+            image.Error.Unsupported => fail problem("unsupported image codec"),
+            image.Error.PixelLimit { .. } => fail problem("image exceeds pixel limit"),
+        }
+    }
+    let y = zeros(.UInt8, [img.h.to_u64(), img.w.to_u64(), channels])?
+    for j in 0..img.pixels.len() / 4 {
+        let r = img.pixels[4 * j].to_i64()
+        let g = img.pixels[4 * j + 1].to_i64()
+        let b = img.pixels[4 * j + 2].to_i64()
+        if gray { y.i[j] = (19595 * r + 38470 * g + 7471 * b + 32768) / 65536 }
+        else {
+            y.i[j * 3] = if format == "BGR" { b } else { r }
+            y.i[j * 3 + 1] = g
+            y.i[j * 3 + 2] = if format == "BGR" { r } else { b }
+        }
+    }
+    y
+}
+
+priv fn tiff_number(data: [u8], at: u64, size: u64) -> u64 fails { Error } {
+    if at > data.len() || size > data.len() - at { fail problem("truncated TIFF") }
+    let v: u64 = 0
+    for j in 0..size {
+        let k = if data[0] == 73 { size - 1 - j } else { j }
+        v = (v << 8) | data[at + k].to_u64()
+    }
+    v
+}
+
+// Baseline, chunky TIFF with one or more uncompressed strips.
+priv fn tiff_decode(data: [u8]) -> image.Image fails { Error } {
+    if tiff_number(data, 2, 2)? != 42 { fail problem("invalid TIFF header") }
+    let dir = tiff_number(data, 4, 4)?
+    let entries = tiff_number(data, dir, 2)?
+    let w: u64 = 0
+    let h: u64 = 0
+    let samples: u64 = 1
+    let photo: u64 = 1
+    let starts: Vec<u64> = []
+    let lengths: Vec<u64> = []
+    for j in 0..entries {
+        let base = dir + 2 + 12 * j
+        let tag = tiff_number(data, base, 2)?
+        if tag != 256 && tag != 257 && tag != 258 && tag != 259 && tag != 262 &&
+            tag != 273 && tag != 277 && tag != 279 && tag != 284 { continue }
+        let field = tiff_number(data, base + 2, 2)?
+        if field != 3 && field != 4 { fail problem("expected TIFF SHORT or LONG") }
+        let size: u64 = if field == 3 { 2 } else { 4 }
+        let len = tiff_number(data, base + 4, 4)?
+        if len > MAX_SEQUENCE { fail problem("oversize TIFF directory") }
+        let first = if size * len <= 4 { base + 8 } else { tiff_number(data, base + 8, 4)? }
+        for k in 0..len {
+            let v = tiff_number(data, first + k * size, size)?
+            match tag {
+                256 => w = v, 257 => h = v, 262 => photo = v, 277 => samples = v,
+                273 => starts.push(v), 279 => lengths.push(v),
+                258 if v != 8 => fail problem("expected eight-bit TIFF"),
+                259 | 284 if v != 1 => fail problem("unsupported TIFF compression or layout"),
+                _ => (),
+            }
+        }
+    }
+    if w == 0 || h == 0 || w * h > 32_000_000 || starts.len() != lengths.len() || photo > 2 ||
+        (photo == 2 && samples != 3 && samples != 4) || (photo < 2 && samples != 1) {
+        fail problem("invalid TIFF dimensions or color format")
+    }
+    let pixels = Vec.with_capacity<u8>(w * h * 4)
+    for j in 0..starts.len() {
+        let start = starts[j]
+        let len = lengths[j]
+        if start + len > data.len() || len % samples != 0 || pixels.len() / 4 + len / samples > w * h {
+            fail problem("invalid TIFF strip")
+        }
+        for k in 0..len / samples {
+            let at = start + k * samples
+            if photo == 2 {
+                for c in 0..3 { pixels.push(data[at + c]) }
+            } else {
+                let v = if photo == 0 { 255 - data[at] } else { data[at] }
+                for _ in 0..3 { pixels.push(v) }
+            }
+            pixels.push(255)
+        }
+    }
+    if pixels.len() != w * h * 4 { fail problem("truncated TIFF pixels") }
+    image.Image { w: w.to_u32(), h: h.to_u32(), pixels }
+}
+
+priv fn max_roi(n: Node, x: Tensor, rois: Tensor) -> Tensor fails { Error } {
+    require_float(x)?
+    require_float(rois)?
+    let sizes = ints_attr(n, "pooled_shape")
+    if sizes.len() != 2 || sizes[0] <= 0 || sizes[1] <= 0 || x.dims.len() != 4 ||
+        rois.dims.len() != 2 || rois.dims[1] != 5 { fail problem("invalid MaxRoiPool dimensions") }
+    let scale = float_attr(n, "spatial_scale", 1.0)
+    let w = sizes[1].to_u64()
+    let h = sizes[0].to_u64()
+    let rows = x.dims[2]
+    let cols = x.dims[3]
+    let y = zeros(x.dtype, [rois.dims[0], x.dims[1], h, w])?
+    for r in 0..rois.dims[0] {
+        let b = rois.f[5 * r]
+        if !(b >= 0.0 && b < x.dims[0].to_f64()) { fail problem("invalid batch index") }
+        let coords: Vec<f64> = []
+        for j in 1..5 {
+            let z = rois.f[5 * r + j] * scale
+            if !z.is_finite() || z.abs() > 1e10 { fail problem("invalid ROI") }
+            coords.push(z.round())
+        }
+        let dx = (coords[2] - coords[0] + 1.0).max(1.0) / w.to_f64()
+        let dy = (coords[3] - coords[1] + 1.0).max(1.0) / h.to_f64()
+        for j in 0..h * w {
+            let top = (coords[1] + ((j / w).to_f64() * dy).floor()).clamp(0.0, rows.to_f64()).to_u64()
+            let bottom = (coords[1] + ((j / w + 1).to_f64() * dy).ceil()).clamp(0.0, rows.to_f64()).to_u64()
+            let left = (coords[0] + ((j % w).to_f64() * dx).floor()).clamp(0.0, cols.to_f64()).to_u64()
+            let right = (coords[0] + ((j % w + 1).to_f64() * dx).ceil()).clamp(0.0, cols.to_f64()).to_u64()
+            if top >= bottom || left >= right { continue }
+            for c in 0..x.dims[1] {
+                let base = (b.to_u64() * x.dims[1] + c) * rows * cols
+                let peak = std.f64.NEG_INFINITY
+                for v in top..bottom { for u in left..right { peak = peak.max(x.f[base + v * cols + u]) } }
+                y.f[(r * x.dims[1] + c) * h * w + j] = peak
+            }
+        }
+    }
+    y
+}

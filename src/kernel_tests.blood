@@ -12,7 +12,8 @@ priv fn kernel_test(move node: Node, move xs: Vec<Tensor>, outputs: u64) -> Vec<
     node.outputs = Vec.filled(outputs, "y")
     node.kernel = validate_node(node)?
     let blank = Vec.filled(slots.len(), Tensor {})
-    execute(node, slots, blank)?
+    let streams = Streams {}
+    provide { Cpu, NoTrace, Serial } { execute(node, slots, blank, mut streams)? }
 }
 
 test "broadcasting preserves signed integers beyond 53 bits" {

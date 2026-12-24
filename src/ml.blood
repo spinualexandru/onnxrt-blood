@@ -1,0 +1,231 @@
+/// Classical feature engineering and map operators in ai.onnx.ml.
+namespace onnxrt
+
+priv fn ml_values(n: Node, name: str) -> Vec<f64> {
+    if attr(n, name) is .Some(a) {
+        if a.tensor.dtype.is_float() { return a.tensor.f.clone() }
+        return [v.to_f64() for v in a.floats]
+    }
+    if attr(n, "${name}_as_tensor") is .Some(t) { return t.tensor.f.clone() }
+    []
+}
+
+priv fn ml_list(n: Node, name: str) -> Tensor fails { Error } {
+    let .Some(a) = attr(n, name) else { fail problem("missing $name") }
+    if !(a.tensor.dtype is .Undefined) { return a.tensor.clone() }
+    if !a.strings.is_empty() { return Tensor.from_strings([a.strings.len()], a.strings.clone())? }
+    if !a.floats.is_empty() { return Tensor.from_f32([a.floats.len()], a.floats)? }
+    Tensor.from_ints(.Int64, [a.ints.len()], a.ints.clone())?
+}
+
+priv fn ml_options(n: Node, prefix: str) -> Tensor fails { Error } {
+    let suffixes: Vec<str> = ["tensor", "int64s", "ints", "strings", "floats"]
+    for s in suffixes {
+        let name = "${prefix}_$s"
+        if attr(n, name).is_some() { return ml_list(n, name)? }
+    }
+    fail problem("missing $prefix list")
+}
+
+priv fn match_key(x: Tensor, pos: u64, keys: Tensor) -> Option<u64> {
+    for j in 0..keys.len() {
+        let found = if x.dtype is .String { x.s[pos] == keys.s[j] }
+            else if x.dtype.is_float() { x.f[pos] == keys.f[j] || (x.f[pos].is_nan() && keys.f[j].is_nan()) }
+            else { x.i[pos] == keys.i[j] }
+        if found { return .Some(j) }
+    }
+    .None
+}
+
+priv fn label_encoder(n: Node, x: Tensor) -> Tensor fails { Error } {
+    let cat = n.op.ends_with("CategoryMapper")
+    let keys = if !cat { ml_options(n, "keys")? } else if x.dtype is .String { ml_list(n, "cats_strings")? }
+        else { ml_list(n, "cats_int64s")? }
+    let vals = if !cat { ml_options(n, "values")? } else if x.dtype is .String { ml_list(n, "cats_int64s")? }
+        else { ml_list(n, "cats_strings")? }
+    same_type(x, keys)?
+    if keys.len() != vals.len() { fail problem("label key and value counts differ") }
+    let y = zeros(vals.dtype, x.dims.clone())?
+    let fallback = if attr(n, "default_tensor") is .Some(d) { d.tensor.clone() }
+        else if vals.dtype is .String { Tensor.from_strings([], [text_attr(n, "default_string", "_Unused")])? }
+        else if vals.dtype.is_float() { Tensor.from_floats(vals.dtype, [], [float_attr(n, "default_float", -0.0)])? }
+        else { Tensor.from_ints(vals.dtype, [], [int_attr(n, "default_int64", -1)])? }
+    same_type(y, fallback)?
+    if fallback.len() != 1 { fail problem("expected a scalar label fallback") }
+    for j in 0..x.len() {
+        if match_key(x, j, keys) is .Some(k) { copy_at(mut y, j, vals, k) }
+        else { copy_at(mut y, j, fallback, 0) }
+    }
+    y
+}
+
+priv fn feature_size(x: Tensor) -> (u64, u64) fails { Error } {
+    if !(x.kind is .Dense) || x.dtype is .String { fail problem("expected a numeric feature tensor") }
+    if x.dims.len() == 1 { return (1, x.len()) }
+    if x.dims.len() == 2 { return (x.dims[0], x.dims[1]) }
+    fail problem("expected a feature vector or matrix")
+}
+
+priv fn vector_features(n: Node, a: Vec<view Tensor>) -> Tensor fails { Error } {
+    let dims = ints_attr(n, "inputdimensions")
+    if !dims.is_empty() && dims.len() != n.sources.len() { fail problem("wrong inputdimensions length") }
+    let (rows, _) = feature_size(a[0])?
+    let cols: u64 = 0
+    let widths: Vec<u64> = []
+    for j in 0..n.sources.len() {
+        let (r, c) = feature_size(a[j])?
+        if rows != r { fail problem("unequal input batch sizes") }
+        let width = if dims.is_empty() { c.to_i64() } else { dims[j] }
+        if width < 0 || width > MAX_ELEMENTS.to_i64() { fail problem("invalid feature width") }
+        cols += width.to_u64()
+        widths.push(width.to_u64())
+    }
+    let y = zeros(.Float, [rows, cols])?
+    let base: u64 = 0
+    for j in 0..n.sources.len() {
+        let (_, width) = feature_size(a[j])?
+        for r in 0..rows {
+            for k in 0..std.num.min(widths[j], width) { y.f[base + r * cols + k] = as_float(a[j], r * width + k) }
+        }
+        base += widths[j]
+    }
+    y
+}
+
+priv fn scale_features(n: Node, x: Tensor) -> Tensor fails { Error } {
+    let (rows, width) = feature_size(x)?
+    let norm = text_attr(n, "norm", "MAX")
+    let scale = ml_values(n, "scale")
+    let shift = ml_values(n, "offset")
+    if (scale.len() > 1 && scale.len() != width) || (shift.len() > 1 && shift.len() != width) {
+        fail problem("wrong scale or offset length")
+    }
+    let y = zeros(.Float, x.dims.clone())?
+    for row in 0..rows {
+        let factor: f64 = 1.0
+        if n.op.ends_with("Normalizer") {
+            let sum: f64 = 0.0
+            for j in 0..width {
+                let v = as_float(x, row * width + j)
+                sum = match norm {
+                    "L1" => sum + v.abs(), "L2" => sum + v * v,
+                    "MAX" => sum.max(v.abs()), _ => fail problem("invalid normalization mode"),
+                }
+            }
+            if sum > 0.0 { factor = if norm == "L2" { 1.0 / sum.sqrt() } else { 1.0 / sum } }
+        }
+        for j in 0..width {
+            let k = row * width + j
+            let bias = if shift.is_empty() { 0.0 } else { shift[j % shift.len()] }
+            let weight = if scale.is_empty() { factor } else { scale[j % scale.len()] }
+            y.f[k] = (as_float(x, k) - bias) * weight
+        }
+    }
+    y
+}
+
+priv fn impute(n: Node, x: Tensor) -> Tensor fails { Error } {
+    let (_, width) = feature_size(x)?
+    let values = ml_list(n, if x.dtype.is_float() { "imputed_value_floats" } else { "imputed_value_int64s" })?
+    if values.len() != width && values.len() != 1 { fail problem("invalid imputation list") }
+    let replace = float_attr(n, "replaced_value_float", 0.0)
+    let target = int_attr(n, "replaced_value_int64", 0)
+    let y = x.clone()
+    for j in 0..y.len() {
+        let col = j % width % values.len()
+        if x.dtype.is_float() {
+            if x.f[j] == replace || (replace.is_nan() && x.f[j].is_nan()) { y.f[j] = values.f[col] }
+        } else if x.i[j] == target { y.i[j] = values.i[col] }
+    }
+    y
+}
+
+priv fn zip_map(n: Node, x: Tensor) -> Tensor fails { Error } {
+    let (rows, cols) = feature_size(x)?
+    require_float(x)?
+    let labels = ml_options(n, "classlabels")?
+    if labels.len() != cols { fail problem("class label count mismatch") }
+    let out = Tensor { kind: .MapSequence, dtype: x.dtype }
+    for r in 0..rows {
+        let values = Tensor { kind: .Sequence, dtype: x.dtype }
+        for j in 0..cols { values.items.push(Tensor.from_floats(x.dtype, [], [x.f[r * cols + j]])?) }
+        out.items.push(Tensor.from_map(labels.clone(), move values)?)
+    }
+    out
+}
+
+priv fn map_to_tensor(n: Node, x: Tensor) -> Tensor fails { Error } {
+    if !(x.kind is .MapValue) || x.items.len() != 2 { fail problem("expected a map") }
+    let keys = x.items[0]
+    let values = x.items[1].items
+    if n.op.ends_with("DictVectorizer") {
+        let vocab = ml_list(n, if keys.dtype is .String { "string_vocabulary" } else { "int64_vocabulary" })?
+        same_type(keys, vocab)?
+        let y = zeros(x.dtype, [vocab.len()])?
+        for j in 0..keys.len() {
+            if values[j].len() != 1 { fail problem("map values must be scalars") }
+            if match_key(keys, j, vocab) is .Some(k) { copy_at(mut y, k, values[j], 0) }
+        }
+        return y
+    }
+    if !(keys.dtype is .Int64) { fail problem("expected int64 keys") }
+    let dtype: DType = match text_attr(n, "cast_to", "TO_FLOAT") {
+        "TO_INT64" => .Int64, "TO_FLOAT" => .Float, "TO_STRING" => .String,
+        _ => fail problem("unsupported map cast"),
+    }
+    let sparse = text_attr(n, "map_form", "DENSE") == "SPARSE"
+    let width = if sparse { int_attr(n, "max_map", 1) } else { keys.len().to_i64() }
+    if width < 0 { fail problem("invalid map size") }
+    let y = zeros(dtype, [1, width.to_u64()])?
+    let order: Vec<u64> = [j for j in 0..keys.len()]
+    order.sort_by { l, r => keys.i[l].cmp(keys.i[r]) }
+    for j in 0..order.len() {
+        let k = order[j]
+        let pos = if sparse { keys.i[k] } else { j.to_i64() }
+        if pos < 0 || pos >= width || values[k].len() != 1 { fail problem("invalid map entry") }
+        copy_at(mut y, pos.to_u64(), cast_tensor(values[k], dtype)?, 0)
+    }
+    y
+}
+
+priv fn ml_feature(n: Node, a: Vec<view Tensor>) -> Tensor fails { Error } {
+    let x = a[0]
+    if n.op.ends_with("CastMap") || n.op.ends_with("DictVectorizer") { return map_to_tensor(n, x)? }
+    if !(x.kind is .Dense) { fail problem("expected a tensor") }
+    match n.op {
+        "ai.onnx.ml.Binarizer" => {
+            if x.dtype is .String { fail problem("expected numbers") }
+            let cutoff = float_attr(n, "threshold", 0.0)
+            let y = zeros(x.dtype, x.dims.clone())?
+            for j in 0..x.len() {
+                let v = bit(as_float(x, j) > cutoff)
+                if x.dtype.is_float() { y.f[j] = v.to_f64() } else { y.i[j] = v }
+            }
+            y
+        },
+        "ai.onnx.ml.ArrayFeatureExtractor" => {
+            let ids = a[1].to_owned()
+            ids.dims = [ids.len()]
+            let y = gather(Node { attrs: [Attribute { name: "axis", int_value: -1 }] }, x, ids)?
+            if x.dims.len() == 1 { y.dims = [1, y.len()] }
+            y
+        },
+        "ai.onnx.ml.OneHotEncoder" => {
+            let cats = ml_options(n, "cats")?
+            let tokens = cast_tensor(x, cats.dtype)?
+            let dims = x.dims.clone()
+            dims.push(cats.len())
+            let y = zeros(.Float, move dims)?
+            for j in 0..x.len() {
+                if match_key(tokens, j, cats) is .Some(k) { y.f[j * cats.len() + k] = 1.0 }
+                else if int_attr(n, "zeros", 1) == 0 { fail problem("unknown category") }
+            }
+            y
+        },
+        "ai.onnx.ml.FeatureVectorizer" => vector_features(n, a)?,
+        "ai.onnx.ml.ZipMap" => zip_map(n, x)?,
+        "ai.onnx.ml.Imputer" => impute(n, x)?,
+        "ai.onnx.ml.Scaler" | "ai.onnx.ml.Normalizer" => scale_features(n, x)?,
+        _ => label_encoder(n, x)?,
+    }
+}

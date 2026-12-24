@@ -20,9 +20,12 @@ pub enum DType {
     Int16
     Int32
     Int64
+    String
     Bool
     Float16
     Double
+    Complex64
+    Complex128
     UInt32
     UInt64
     BFloat16
@@ -41,8 +44,8 @@ pub enum DType {
 pub fn DType.from_code(code: i64) -> DType fails { Error } {
     match code {
         1 => .Float, 2 => .UInt8, 3 => .Int8, 4 => .UInt16, 5 => .Int16,
-        6 => .Int32, 7 => .Int64, 9 => .Bool, 10 => .Float16, 11 => .Double,
-        12 => .UInt32, 13 => .UInt64, 16 => .BFloat16,
+        6 => .Int32, 7 => .Int64, 8 => .String, 9 => .Bool, 10 => .Float16, 11 => .Double,
+        12 => .UInt32, 13 => .UInt64, 14 => .Complex64, 15 => .Complex128, 16 => .BFloat16,
         17 => .Float8E4M3FN,
         18 => .Float8E4M3FNUZ,
         19 => .Float8E5M2,
@@ -57,8 +60,8 @@ pub fn DType.from_code(code: i64) -> DType fails { Error } {
 pub fn DType.code(t: DType) -> i64 {
     match t {
         .Undefined => 0, .Float => 1, .UInt8 => 2, .Int8 => 3, .UInt16 => 4,
-        .Int16 => 5, .Int32 => 6, .Int64 => 7, .Bool => 9, .Float16 => 10,
-        .Double => 11, .UInt32 => 12, .UInt64 => 13, .BFloat16 => 16,
+        .Int16 => 5, .Int32 => 6, .Int64 => 7, .String => 8, .Bool => 9, .Float16 => 10,
+        .Double => 11, .UInt32 => 12, .UInt64 => 13, .Complex64 => 14, .Complex128 => 15, .BFloat16 => 16,
         .Float8E4M3FN => 17,
         .Float8E4M3FNUZ => 18,
         .Float8E5M2 => 19,
@@ -73,26 +76,49 @@ pub fn DType.is_float(t: DType) -> bool {
     compact(t) || t is .Float | .Double | .Float16 | .BFloat16
 }
 
+pub fn DType.is_complex(t: DType) -> bool { t is .Complex64 | .Complex128 }
+
 priv fn byte_width(t: DType) -> u64 {
     if compact(t) { return 1 }
     match t {
         .Bool | .Int8 | .UInt8 => 1,
         .Int16 | .UInt16 | .Float16 | .BFloat16 => 2,
         .Int32 | .UInt32 | .Float => 4,
+        .Complex128 => 16,
         _ => 8,
     }
 }
 
+@derive(Copy, Eq, Show)
+pub enum ValueKind {
+    Dense
+    Sequence
+    Optional
+    OptionalSequence
+    MapValue
+    MapSequence
+}
+
+/// A named graph value. Dense values store one active lane vector. Containers
+/// own their elements, with dtype naming the leaf tensor type.
 pub struct Tensor {
+    priv kind: ValueKind = .Dense
+    priv s: Vec<str> = []
+    priv items: Vec<Tensor> = []
     priv dtype: DType = .Undefined
     priv dims: Vec<u64> = []
     priv f: Vec<f64> = []
+    priv im: Vec<f64> = []
     priv i: Vec<i64> = []
 }
 
+pub fn Tensor.kind(x: Tensor) -> ValueKind { x.kind }
+pub fn Tensor.strings(x: Tensor) -> [str] { x.s.view_of() }
+pub fn Tensor.elements(x: Tensor) -> [Tensor] { x.items.view_of() }
 pub fn Tensor.dtype(x: Tensor) -> DType { x.dtype }
 pub fn Tensor.shape(x: Tensor) -> [u64] { x.dims.view_of() }
-pub fn Tensor.len(x: Tensor) -> u64 { x.f.len() + x.i.len() }
+pub fn Tensor.len(x: Tensor) -> u64 { x.f.len() + x.i.len() + x.s.len() + x.items.len() }
+pub fn Tensor.imaginary(x: Tensor) -> [f64] { x.im.view_of() }
 pub fn Tensor.floats(x: Tensor) -> [f64] { x.f.view_of() }
 /// UInt64 elements are held as their two's-complement bit patterns.
 pub fn Tensor.integers(x: Tensor) -> [i64] { x.i.view_of() }
@@ -169,8 +195,25 @@ pub fn Tensor.from_floats(dtype: DType, move shape: Vec<u64>, move data: Vec<f64
     Tensor { dtype, dims: shape, f: data }
 }
 
+/// Real and imaginary components occupy separate vectors in memory.
+pub fn Tensor.from_complex(dtype: DType, move shape: Vec<u64>, move real: Vec<f64>, move imag: Vec<f64>) -> Tensor fails { Error } {
+    if !dtype.is_complex() || count(shape)? != real.len() || imag.len() != real.len() {
+        fail problem("inconsistent complex tensor components")
+    }
+    if dtype is .Complex64 {
+        for v in mut real { v = narrow_float(.Float, v) }
+        for v in mut imag { v = narrow_float(.Float, v) }
+    }
+    Tensor { dtype, dims: shape, f: real, im: imag }
+}
+
+pub fn Tensor.from_strings(move shape: Vec<u64>, move data: Vec<str>) -> Tensor fails { Error } {
+    if count(shape)? != data.len() { fail problem("wrong string element count") }
+    Tensor { dtype: .String, dims: shape, s: data }
+}
+
 pub fn Tensor.from_ints(dtype: DType, move shape: Vec<u64>, move data: Vec<i64>) -> Tensor fails { Error } {
-    if dtype.is_float() || dtype is .Undefined { fail problem("an integer or boolean dtype is required") }
+    if dtype.is_float() || dtype.is_complex() || dtype is .Undefined | .String { fail problem("an integer or boolean dtype is required") }
     if count(shape)? != data.len() { fail problem("shape $shape does not match ${data.len()} values") }
     for v in data {
         if narrow_int(dtype, v) != v { fail problem("value $v does not fit $dtype") }
@@ -185,13 +228,17 @@ pub fn Tensor.from_f32(move shape: Vec<u64>, data: [f32]) -> Tensor fails { Erro
 
 priv fn zeros(dtype: DType, move dims: Vec<u64>) -> Tensor fails { Error } {
     let n = count(dims)?
+    if dtype.is_complex() { return Tensor { dtype, dims, f: Vec.filled(n, 0.0), im: Vec.filled(n, 0.0) } }
+    if dtype is .String { return Tensor { dtype, dims, s: Vec.filled(n, "") } }
     if dtype.is_float() { return Tensor { dtype, dims, f: Vec.filled(n, 0.0) } }
     if dtype is .Undefined { fail problem("missing tensor type") }
     Tensor { dtype, dims, i: Vec.filled(n, 0) }
 }
 
 priv fn copy_at(mut y: Tensor, dst: u64, x: Tensor, src: u64) {
-    if x.dtype.is_float() { y.f[dst] = x.f[src] } else { y.i[dst] = x.i[src] }
+    if x.dtype is .String { y.s[dst] = x.s[src].clone() }
+    else if x.dtype.is_complex() { y.f[dst] = x.f[src]; y.im[dst] = x.im[src] }
+    else if x.dtype.is_float() { y.f[dst] = x.f[src] } else { y.i[dst] = x.i[src] }
 }
 
 priv fn as_float(x: Tensor, index: u64) -> f64 {
@@ -206,6 +253,7 @@ priv fn truth(x: Tensor, index: u64) -> bool {
 
 pub fn DType.name(t: DType) -> str {
     match t {
+        .Complex64 => "complex64", .Complex128 => "complex128",
         .Float => "float32", .Double => "float64", .Float16 => "float16", .BFloat16 => "bfloat16",
         .Float8E4M3FN => "float8e4m3fn", .Float8E4M3FNUZ => "float8e4m3fnuz",
         .Float8E5M2 => "float8e5m2", .Float8E5M2FNUZ => "float8e5m2fnuz",
@@ -213,7 +261,7 @@ pub fn DType.name(t: DType) -> str {
         .Int64 => "int64", .Int32 => "int32", .Int16 => "int16", .Int8 => "int8",
         .UInt64 => "uint64", .UInt32 => "uint32", .UInt16 => "uint16", .UInt8 => "uint8",
         .Int4 => "int4", .UInt4 => "uint4", .Int2 => "int2", .UInt2 => "uint2",
-        .Bool => "bool", .Undefined => "undefined",
+        .String => "string", .Bool => "bool", .Undefined => "undefined",
     }
 }
 

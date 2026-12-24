@@ -1,0 +1,52 @@
+/// Complete events use the Chrome Trace Event format. All timestamps and
+/// durations are microseconds relative to the beginning of this run.
+namespace onnxrt
+
+// A consumer that only runs models in memory needs no host clock grant.
+// Only run_profiled wires the application's clock into the execution loop.
+priv service TraceClock {
+    fn now() -> u64
+}
+
+priv layer NoTrace: TraceClock {
+    fn now() -> u64 { 0 }
+}
+
+priv layer Timed: TraceClock needs { std.sys.Clock } {
+    fn now() -> u64 { std.sys.Clock.now() }
+}
+
+@derive(std.Json)
+pub struct TraceArgs {
+    pub op_name: str
+    pub scope: str
+    pub provider: str
+}
+
+@derive(std.Json)
+pub struct TraceEvent {
+    pub name: str
+    pub cat: str = "Node"
+    pub ph: str = "X"
+    pub pid: u64 = 1
+    pub tid: u64 = 1
+    pub ts: f64
+    pub dur: f64
+    pub args: TraceArgs
+}
+
+priv fn record_step(mut streams: Streams, n: Node, start: u64) needs { TraceClock } {
+    let end = TraceClock.now()
+    let label = if !n.name.is_empty() { n.name.clone() } else { "${n.op} (${n.outputs[0]})" }
+    streams.events.push(TraceEvent {
+        name: move label, ts: (start - streams.begin).to_f64() / 1000.0, dur: (end - start).to_f64() / 1000.0,
+        args: TraceArgs { op_name: n.op.clone(), scope: streams.scope.clone(),
+                          provider: if streams.offloaded { "ExecutionProvider" } else { "CPU" } },
+    })
+}
+
+pub fn InferenceSession.run_profiled(s: InferenceSession, move feeds: Map<str, Tensor>, names: [str], seed: u64) -> (Map<str, Tensor>, Vec<TraceEvent>) needs { ExecutionProvider, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let streams = Streams { seed, profile: true, begin: std.sys.Clock.now() }
+    let results = provide { Parallel, Timed } { evaluate(s, move feeds, names, mut streams)? }
+    (move results, move streams.events)
+}

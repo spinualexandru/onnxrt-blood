@@ -1,0 +1,206 @@
+namespace onnxrt
+
+test "string tensor can contain empty values and non-ASCII text" {
+    let x = Tensor.from_strings([2, 2], ["", "café", "東京", ""])?
+    let y = Tensor.decode(x.encode("words"))?
+    assert y.strings().to_vec() == x.s
+    let out = kernel_test(Node { op: "Transpose" }, [move y], 1)?
+    assert out[0].s == ["", "東京", "café", ""]
+}
+
+test "complex raw data and permutations keep both components" {
+    let types: Vec<DType> = [.Complex64, .Complex128]
+    for t in types {
+        let x = Tensor.from_complex(t, [2, 2], [1.0, 3.0, 5.0, 7.0], [2.0, 4.0, 6.0, 8.0])?
+        let y = Tensor.decode(x.encode("z"))?
+        assert y.dtype == t
+        assert y.len() == 4
+        let z = kernel_test(Node { op: "Transpose" }, [move y], 1)?
+        assert z[0].f == [1.0, 5.0, 3.0, 7.0]
+        assert z[0].imaginary().to_vec() == [2.0, 6.0, 4.0, 8.0]
+        let round = Tensor.from_raw_data(t, [2, 2], z[0].raw_data()?)?
+        assert round.im == z[0].im
+    }
+}
+
+test "optional sequence codec distinguishes an empty sequence from an absent value" {
+    let info = ValueInfo { kind: .OptionalSequence, dtype: .String }
+    let empty = Tensor.empty_optional(.String, true)
+    let seq = Tensor.optional(Tensor.sequence(.String, [])?)?
+    assert info.decode(empty.encode("absent"))?.elements().len() == 0
+    assert info.decode(seq.encode("empty"))?.elements().len() == 1
+    let x = Tensor.from_strings([1], ["hello"])?
+    let data = Tensor.optional(Tensor.sequence(.String, [move x])?)?
+    let decoded = info.decode(data.encode("value"))?
+    assert decoded.items[0].items[0].s[0] == "hello"
+    assert (try Tensor.sequence(.Int32, [Tensor.from_strings([1], ["x"])?])).is_err()
+}
+
+test "sparse coordinates reject duplicates and descending indices" {
+    let v = Tensor.from_ints(.Int64, [2], [3, 5])?
+    let flat = Tensor.from_ints(.Int64, [2], [0, 3])?
+    let dense = densify(v, flat, [2, 2])?
+    assert dense.i == [3, 0, 0, 5]
+    let bad: Vec<Vec<i64>> = [[0, 0], [1, 0], [-1, 2], [0, 4]]
+    for indices in bad {
+        let ids = Tensor.from_ints(.Int64, [2], indices.clone())?
+        assert (try densify(v, ids, [2, 2])).is_err()
+    }
+}
+
+test "optional feeds can be omitted or supplied as a dense value" {
+    let g = Graph {
+        inputs: [ValueInfo { name: "x", kind: .Optional, dtype: .Float }],
+        outputs: [ValueInfo { name: "present", dtype: .Bool }],
+        nodes: [Node { op: "OptionalHasElement", inputs: ["x"], outputs: ["present"] }],
+    }
+    let session = compile_scope(move g, 18, 9, Map.new(), 0)?
+    let absent = session.run(Map.new())?
+    assert absent.get("present")?.i == [0]
+    let supplied = session.run(test_input("x", Tensor.from_f32([], [1.0])?))?
+    assert supplied.get("present")?.i == [1]
+}
+
+test "selecting a random output preserves its stream" {
+    let graph = Graph {
+        outputs: [ValueInfo { name: "a", dtype: .Float }, ValueInfo { name: "b", dtype: .Float }],
+        nodes: [Node { op: "RandomNormal", outputs: ["a"], attrs: [Attribute { name: "shape", ints: [64] }] },
+                Node { op: "RandomUniform", outputs: ["b"], attrs: [Attribute { name: "shape", ints: [32] }] }],
+    }
+    let session = compile_scope(move graph, 18, 9, Map.new(), 0)?
+    let all = session.run_seeded(Map.new(), [], 125)?
+    let second = session.run_seeded(Map.new(), ["b"], 125)?
+    let other = session.run_seeded(Map.new(), ["b"], 126)?
+    assert all.get("b")?.f == second.get("b")?.f
+    assert all.get("b")?.f != other.get("b")?.f
+}
+
+test "invalid stochastic arguments produce recoverable diagnostics" {
+    let x = Tensor.from_f32([2], [-0.1, 1.0])?
+    assert (try kernel_test(Node { op: "Bernoulli" }, [x.clone()], 1)).is_err()
+    let mode = Tensor.from_ints(.Bool, [], [1])?
+    let p = Tensor.from_f32([], [1.0])?
+    assert (try kernel_test(Node { op: "Dropout" }, [move x, move p, move mode], 1)).is_err()
+}
+
+test "reverse mode accumulates repeated uses and reduces broadcast axes" {
+    let g = Graph {
+        inputs: [ValueInfo { name: "x", dtype: .Float }, ValueInfo { name: "b", dtype: .Float }],
+        outputs: [ValueInfo { name: "grad", dtype: .Float }],
+        nodes: [
+            Node { op: "Add", inputs: ["x", "b"], outputs: ["s"] },
+            Node { op: "Mul", inputs: ["s", "s"], outputs: ["square"] },
+            Node { op: "ReduceSum", inputs: ["square"], outputs: ["cost"] },
+            Node { op: "ai.onnx.preview.training.Gradient", inputs: ["b", "x"], outputs: ["grad"],
+                   attrs: [Attribute { name: "xs", strings: ["b"] }, Attribute { name: "zs", strings: ["x"] },
+                           Attribute { name: "y", text: "cost" }] },
+        ],
+    }
+    let s = compile_scope(move g, 18, 9, Map.new(), 0)?
+    let inputs = test_input("x", Tensor.from_f32([2, 2], [1.0, 2.0, 3.0, 4.0])?)
+    inputs.insert("b", Tensor.from_f32([2], [0.5, 1.0])?)
+    let outputs = s.run(move inputs)?
+    assert outputs.get("grad")?.f == [10.0, 16.0]
+}
+
+test "convolution gradient scatters into overlapping receptive fields" {
+    let n = Node { op: "Conv" }
+    let x = Tensor.from_f32([1, 1, 3], [3.0, 2.0, 1.0])?
+    let w = Tensor.from_f32([1, 1, 2], [2.0, -1.0])?
+    let dy = Tensor.from_f32([1, 1, 2], [5.0, 4.0])?
+    let dx = zeros(.Float, x.dims.clone())?
+    let dw = zeros(.Float, w.dims.clone())?
+    conv_derivative(n, x, w, 0, dy, mut dx)?
+    conv_derivative(n, x, w, 1, dy, mut dw)?
+    assert dx.f == [10.0, 3.0, -4.0]
+    assert dw.f == [23.0, 14.0]
+}
+
+priv layer TestProvider: ExecutionProvider {
+    fn compute(n: Node, inputs: Vec<view Tensor>) -> Option<Vec<Tensor>> fails { Error } {
+        if n.operator() != "example.Double" { return .None }
+        .Some([binary(Node { op: "Add" }, inputs[0], inputs[0])?])
+    }
+}
+
+test "a custom provider composes with built-in kernels" {
+    let g = Graph {
+        inputs: [ValueInfo { name: "x", dtype: .Float }],
+        outputs: [ValueInfo { name: "y", dtype: .Float }],
+        nodes: [Node { domain: "example", op: "example.Double", inputs: ["x"], outputs: ["v"] },
+                Node { op: "Relu", inputs: ["v"], outputs: ["y"] }],
+    }
+    let catalog = Catalog { options: SessionOptions { extensions: ["example.Double"] } }
+    catalog.versions.insert("example", 1)
+    let session = compile_plan(move g, 18, 9, Map.new(), 0, catalog)?
+    let x = Tensor.from_f32([2], [-1.0, 3.0])?
+    assert (try session.run(test_input("x", x.clone()))).is_err()
+    provide { TestProvider, std.tasks.PoolTasks } {
+        let result = session.run_with_provider(test_input("x", move x), [], 0)?
+        assert result.get("y")?.f == [0.0, 6.0]
+    }
+}
+
+test "ORT file offsets and malformed JP2 boxes are checked" {
+    let bad: Vec<u8> = [255, 255, 255, 127, 79, 82, 84, 77]
+    assert (try InferenceSession.from_bytes(bad)).is_err()
+    let short: Vec<u8> = [0, 0, 0, 30, 106, 80, 32, 32, 13, 10, 135, 10]
+    assert (try jp2_decode(short)).is_err()
+}
+
+test "inference folds constants and preserves feed overrides and rounding" {
+    let g = Graph {
+        inputs: [ValueInfo { name: "x", dtype: .Float }],
+        weights: [("a", Tensor.from_f32([], [16777216.0])?), ("b", Tensor.from_f32([], [1.0])?),
+                  ("x", Tensor.from_f32([], [3.0])?)],
+        outputs: [ValueInfo { name: "y", dtype: .Float }],
+        nodes: [
+            Node { op: "Add", inputs: ["a", "b"], outputs: ["plus"] },
+            Node { op: "Sub", inputs: ["plus", "a"], outputs: ["bias"] },
+            Node { op: "Add", inputs: ["x", "bias"], outputs: ["y"] },
+            Node { op: "Abs", inputs: ["x"], outputs: ["unused"] },
+        ],
+    }
+    let off = Catalog { options: SessionOptions { optimize: false } }
+    let plain = compile_plan(g.clone(), 18, 9, Map.new(), 0, off)?
+    let folded = compile_scope(move g, 18, 9, Map.new(), 0)?
+    assert plain.steps.len() == 4 && folded.steps.len() == 1
+    assert folded.run(Map.new())?.get("y")?.f == [3.0]
+    let feeds = test_input("x", Tensor.from_f32([], [7.0])?)
+    let a = plain.run(feeds.clone())?
+    let b = folded.run(move feeds)?
+    assert a.get("y")?.f == b.get("y")?.f && b.get("y")?.f == [7.0]
+}
+
+test "folding defers failures on an unrequested output" {
+    let g = Graph {
+        weights: [("x", zeros(.Int64, [])?)],
+        outputs: [ValueInfo { name: "ok", dtype: .Int64 }, ValueInfo { name: "bad", dtype: .Int64 }],
+        nodes: [Node { op: "Identity", inputs: ["x"], outputs: ["ok"] },
+                Node { op: "Div", inputs: ["x", "x"], outputs: ["bad"] }],
+    }
+    let s = compile_scope(move g, 18, 9, Map.new(), 0)?
+    assert s.run_selected(Map.new(), ["ok"])?.get("ok")?.i == [0]
+    assert (try s.run(Map.new())).is_err()
+}
+
+test "maps preserve entry order and reject duplicate keys" {
+    let v = Tensor.sequence(.Int64, [Tensor.from_ints(.Int64, [], [9])?, Tensor.from_ints(.Int64, [], [7])?])?
+    let keys = Tensor.from_strings([2], ["z", "a"])?
+    let map = Tensor.from_map(move keys, v.clone())?
+    let info = ValueInfo { kind: .MapValue, dtype: .Int64, key_type: .String }
+    let result = info.decode(map.encode("m"))?
+    assert result.items[0].s == ["z", "a"]
+    assert result.items[1].items[1].i == [7]
+    let bad = Tensor.from_ints(.Int64, [2], [4, 4])?
+    assert (try Tensor.from_map(move bad, move v)).is_err()
+}
+
+test "sparse encoding handles empty and complex tensors" {
+    let info = ValueInfo { sparse: true, dtype: .Complex64 }
+    let zero = zeros(.Complex64, [0, 3])?
+    assert info.decode(zero.encode_sparse("zero")?)?.dims == [0, 3]
+    let value = Tensor.from_complex(.Complex64, [2, 2], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 7.0])?
+    let after = info.decode(value.encode_sparse("z")?)?
+    assert value.f == after.f && value.im == after.im
+}

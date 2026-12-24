@@ -4,6 +4,7 @@ namespace onnxrt
 
 pub struct InferenceSession {
     priv graph_name: str
+    priv metadata: ModelMetadata
     priv ir: i64
     priv version: i64
     priv inputs: Vec<ValueInfo>
@@ -15,6 +16,7 @@ pub struct InferenceSession {
 }
 
 pub fn InferenceSession.name(s: InferenceSession) -> view str { s.graph_name }
+pub fn InferenceSession.metadata(s: InferenceSession) -> view ModelMetadata { s.metadata }
 pub fn InferenceSession.ir_version(s: InferenceSession) -> i64 { s.ir }
 pub fn InferenceSession.opset(s: InferenceSession) -> i64 { s.version }
 pub fn InferenceSession.inputs(s: InferenceSession) -> [ValueInfo] { s.inputs.view_of() }
@@ -27,11 +29,16 @@ pub fn InferenceSession.from_bytes(data: [u8]) -> InferenceSession fails { Error
 
 /// Explicitly supply the byte buffers referenced by external_data.location.
 pub fn InferenceSession.from_bytes_with_data(data: [u8], blobs: Map<str, Vec<u8>>) -> InferenceSession fails { Error } {
-    let (graph, version, ir) = parse_model(data, blobs) catch {
+    InferenceSession.load(data, blobs, SessionOptions {})?
+}
+
+pub fn InferenceSession.load(data: [u8], blobs: Map<str, Vec<u8>>, options: SessionOptions) -> InferenceSession fails { Error } {
+    let (graph, version, ir, catalog) = parse_model(data, blobs) catch {
         proto.Error { at, fault } => fail problem("invalid protobuf at byte $at of message ($fault)"),
         _ => ?,
     }
-    compile_scope(move graph, version, ir, blobs, 0)?
+    catalog.options = options.clone()
+    compile_plan(move graph, version, ir, blobs, 0, catalog)?
 }
 
 pub fn InferenceSession.open(path: str) -> InferenceSession needs { std.sys.Fs } fails { Error, std.sys.IoError } {
@@ -39,10 +46,21 @@ pub fn InferenceSession.open(path: str) -> InferenceSession needs { std.sys.Fs }
 }
 
 priv fn check_value(info: ValueInfo, x: Tensor, mut symbols: Map<str, u64>) fails { Error } {
-    if !(info.dtype is .Undefined) && info.dtype != x.dtype {
+    if info.dtype is .Undefined { return }
+    if info.dtype != x.dtype {
         fail problem("'${info.name}' expects ${info.dtype}, got ${x.dtype}")
     }
-    if !info.known_rank { return }
+    if info.kind != x.kind && !(info.kind is .Optional && x.kind is .Dense) &&
+        !(info.kind is .OptionalSequence && x.kind is .Sequence) {
+        fail problem("'${info.name}' expects ${info.kind}, got ${x.kind}")
+    }
+    if x.kind is .MapValue && x.items[0].dtype != info.key_type { fail problem("incorrect map key type") }
+    if x.kind is .MapSequence {
+        for entry in x.items {
+            if entry.items[0].dtype != info.key_type { fail problem("incorrect map key type") }
+        }
+    }
+    if !(x.kind is .Dense) || !info.known_rank { return }
     if info.dims.len() != x.dims.len() {
         fail problem("'${info.name}' expects shape ${info.dims}, got ${x.dims}")
     }
@@ -74,7 +92,9 @@ priv fn constant(n: Node) -> Tensor fails { Error } {
     if n.attrs.len() != 1 { fail problem("Constant expects a single value attribute") }
     let a = n.attrs[0]
     match a.name {
-        "value" if !(a.tensor.dtype is .Undefined) => a.tensor.clone(),
+        "value_string" => Tensor.from_strings([], [a.text.clone()])?,
+        "value_strings" => Tensor.from_strings([a.strings.len()], a.strings.clone())?,
+        "value" | "sparse_value" if !(a.tensor.dtype is .Undefined) => a.tensor.clone(),
         "value_int" => Tensor.from_ints(.Int64, [], [a.int_value])?,
         "value_ints" => Tensor.from_ints(.Int64, [a.ints.len()], a.ints.clone())?,
         "value_float" => Tensor.from_floats(.Float, [], [a.float_value])?,
@@ -84,9 +104,14 @@ priv fn constant(n: Node) -> Tensor fails { Error } {
 }
 
 priv fn compile_scope(move g: Graph, version: i64, ir: i64, blobs: Map<str, Vec<u8>>, depth: u64) -> InferenceSession fails { Error } {
+    compile_plan(move g, version, ir, blobs, depth, Catalog {})?
+}
+
+priv fn compile_plan(move g: Graph, version: i64, ir: i64, blobs: Map<str, Vec<u8>>, depth: u64, catalog: Catalog) -> InferenceSession fails { Error } {
+    if catalog.options.threads == 0 { fail problem("thread count must be positive") }
     if depth > 12 { fail problem("subgraph nesting limit exceeded") }
     let s = InferenceSession {
-        graph_name: g.name, version, ir,
+        graph_name: g.name, metadata: g.metadata, version, ir,
         inputs: [], outputs: g.outputs, slots: Map.new(), initial: [Tensor {}], steps: [],
     }
     for pair in move g.weights {
@@ -103,14 +128,21 @@ priv fn compile_scope(move g: Graph, version: i64, ir: i64, blobs: Map<str, Vec<
             if ir < 4 { continue }
             info.has_default = true
         } else {
-            allocate_slot(mut s, info.name, Tensor {})?
+            if info.kind is .Optional | .OptionalSequence {
+                info.has_default = true
+                allocate_slot(mut s, info.name, Tensor { kind: info.kind, dtype: info.dtype })?
+            } else { allocate_slot(mut s, info.name, Tensor {})? }
         }
         s.inputs.push(move info)
     }
     // ONNX serializes nodes in topological order. Resolving each input before
     // inserting the outputs rejects cycles, forward references and name reuse.
+    let random_index: u64 = 0
+    let unpacked: Map<u64, u64> = Map.new()
     for n in move g.nodes {
-        n.version = version
+        n.threads = catalog.options.threads
+        n.version = if n.domain.is_empty() { version } else { catalog.versions.get(n.domain) ?? 0 }
+        if n.version == 0 { fail problem("missing opset import for '${n.domain}'") }
         if n.op == "Constant" {
             if !n.inputs.is_empty() || n.outputs.len() != 1 { fail problem("invalid Constant arity") }
             allocate_slot(mut s, n.outputs[0], constant(n)?)?
@@ -121,19 +153,29 @@ priv fn compile_scope(move g: Graph, version: i64, ir: i64, blobs: Map<str, Vec<
                 n.sources.push(source_id(mut s, key, depth)?)
             }
         }
+        for def in catalog.functions {
+            if n.op == def.op && n.overload == def.overload {
+                let body = instantiate(def, n)?
+                let local = Catalog { options: catalog.options.clone(), versions: def.versions.clone(), functions: catalog.functions.clone() }
+                let child = compile_plan(move body, def.versions.get("") ?? version, ir, blobs, depth + 1, local)?
+                if !child.captures.is_empty() { fail problem("undefined local function input") }
+                n.bodies.push(move child)
+                break
+            }
+        }
         let keys: Vec<str> = match n.op {
             "If" => ["then_branch", "else_branch"],
-            "Loop" | "Scan" => ["body"],
+            "Loop" | "Scan" | "SequenceMap" => ["body"],
             _ => [],
         }
         let implicit: Vec<u64> = []
         for label in keys {
             let .Some(sub) = attr(n, label) else { fail problem("missing $label in ${n.op}") }
-            let graph = parse_graph(sub.graph, blobs, true) catch {
+            let graph = if !sub.nested.is_empty() { sub.nested[0].clone() } else { parse_graph(sub.graph, blobs, true) catch {
                 proto.Error { at, fault } => fail problem("invalid subgraph at byte $at ($fault)"),
                 _ => ?,
-            }
-            let child = compile_scope(move graph, version, ir, blobs, depth + 1)?
+            } }
+            let child = compile_plan(move graph, version, ir, blobs, depth + 1, catalog)?
             for key in child.captures {
                 if !n.captures.contains(key) {
                     n.captures.push(key.clone())
@@ -142,14 +184,36 @@ priv fn compile_scope(move g: Graph, version: i64, ir: i64, blobs: Map<str, Vec<
             }
             n.bodies.push(move child)
         }
+        if n.op == "ai.onnx.preview.training.Gradient" { prepare_gradient(s, mut n, mut implicit)? }
         for key in n.outputs {
             if key.is_empty() { n.targets.push(0) } else {
                 n.targets.push(allocate_slot(mut s, key, Tensor {})?)
             }
         }
-        n.kernel = validate_node(n)?
+        n.kernel = if keys.is_empty() && !n.bodies.is_empty() { .Call }
+            else if !n.domain.is_empty() && catalog.options.extensions.contains(n.op) && !n.targets.is_empty() { .Custom }
+            else { validate_node(n)? }
+        if n.kernel is .Random {
+            n.random_index = random_index
+            random_index += 1
+        }
+        if n.op == "com.microsoft.nchwc.Conv" {
+            let source = n.sources[1]
+            if unpacked.lookup(source) is .Some(index) { n.sources[1] = index } else {
+                let dynamic = false
+                for info in s.inputs { if info.name == n.inputs[1] { dynamic = true } }
+                if s.initial[source].dtype is .Undefined || dynamic {
+                    fail problem("NCHWc convolution requires constant filters")
+                }
+                let weights = unpack_filters(s.initial[source], catalog.options.nchwc_block)?
+                let id = s.initial.len()
+                unpacked.insert(source, id)
+                s.initial.push(move weights)
+                n.sources[1] = id
+            }
+        }
         for id in implicit { n.sources.push(id) }
-        if !n.bodies.is_empty() { n.attrs = [a.clone() for a in n.attrs if a.graph.is_empty()] }
+        if !n.bodies.is_empty() { n.attrs = [a.clone() for a in n.attrs if a.graph.is_empty() && a.nested.is_empty()] }
         s.steps.push(move n)
     }
     // Walk backwards to attach a release to the last consumer of each value.
@@ -158,6 +222,7 @@ priv fn compile_scope(move g: Graph, version: i64, ir: i64, blobs: Map<str, Vec<
         let .Some(id) = s.slots.lookup(info.name) else { fail problem("undefined output '${info.name}'") }
         if !live.insert(id) { fail problem("duplicate output '${info.name}'") }
     }
+    if catalog.options.optimize { simplify_plan(mut s, live) }
     let pos = s.steps.len()
     while pos > 0 {
         pos -= 1
@@ -179,7 +244,7 @@ priv fn resolve(initial: Vec<Tensor>, frame: Vec<Tensor>, id: u64) -> view Tenso
 
 // Borrow the weight and activation buffers only for the duration of a kernel.
 // Padding simplifies access to omitted trailing inputs (e.g. Gemm's C).
-priv fn execute(n: Node, initial: Vec<Tensor>, frame: Vec<Tensor>) -> Vec<Tensor> fails { Error } {
+priv fn execute(n: Node, initial: Vec<Tensor>, frame: Vec<Tensor>, mut streams: Streams) -> Vec<Tensor> needs { ExecutionProvider, TraceClock, CpuSchedule } fails { Error } {
     let args: Vec<view Tensor> = []
     for id in n.sources {
         let value: view Tensor = resolve(initial, frame, id)
@@ -189,9 +254,16 @@ priv fn execute(n: Node, initial: Vec<Tensor>, frame: Vec<Tensor>) -> Vec<Tensor
         let omitted: view Tensor = initial[0]
         args.push(move omitted)
     }
-    dispatch(n, args) catch {
+    if ExecutionProvider.compute(n, args)? is .Some(values) {
+        if values.len() != n.targets.len() { fail problem("wrong provider output count for ${n.op}") }
+        streams.offloaded = true
+        return values
+    }
+    let computed = dispatch(n, args, mut streams) catch {
         Error { message } => fail problem("${n.op} '${n.name}' (${n.outputs}) — $message"),
     }
+    streams.offloaded = false
+    computed
 }
 
 /// Consume named input tensors. Output keys are the graph's declared names.
@@ -202,6 +274,17 @@ pub fn InferenceSession.run(s: InferenceSession, move feeds: Map<str, Tensor>) -
 /// Evaluate just the dependencies of the requested graph outputs. An empty
 /// selection fetches every output. Inputs still obey the model's signature.
 pub fn InferenceSession.run_selected(s: InferenceSession, move feeds: Map<str, Tensor>, names: [str]) -> Map<str, Tensor> fails { Error } {
+    s.run_seeded(move feeds, names, 0)?
+}
+
+/// Select outputs and set the starting seed for unseeded random operators.
+/// Explicit seeds in the graph take precedence.
+pub fn InferenceSession.run_seeded(s: InferenceSession, move feeds: Map<str, Tensor>, names: [str], seed: u64) -> Map<str, Tensor> fails { Error } {
+    let streams = Streams { seed }
+    provide { Cpu, Serial, NoTrace } { evaluate(s, move feeds, names, mut streams)? }
+}
+
+priv fn evaluate(s: InferenceSession, move feeds: Map<str, Tensor>, names: [str], mut streams: Streams) -> Map<str, Tensor> needs { ExecutionProvider, TraceClock, CpuSchedule } fails { Error } {
     let selected: Set<str> = []
     let needed: Set<u64> = []
     let active = Vec.filled(s.steps.len(), names.is_empty())
@@ -231,7 +314,9 @@ pub fn InferenceSession.run_selected(s: InferenceSession, move feeds: Map<str, T
         let id = s.slots.get(info.name) ?? 0
         if feeds.remove(info.name) is .Some(x) {
             check_value(info, x, mut symbols)?
-            frame[id] = move x
+            frame[id] = if info.kind != x.kind && info.kind is .Optional | .OptionalSequence {
+                Tensor.optional(move x)?
+            } else { move x }
         } else if info.has_default {
             check_value(info, s.initial[id], mut symbols)?
         } else {
@@ -250,20 +335,22 @@ pub fn InferenceSession.run_selected(s: InferenceSession, move feeds: Map<str, T
             for id in n.release { frame[id] = Tensor {} }
             continue
         }
-        let values = execute(n, s.initial, frame)?
+        let start = if streams.profile { TraceClock.now() } else { 0 }
+        streams.offloaded = false
+        let values = if n.kernel is .Gradient { backward(s, frame, n)? }
+            else { execute(n, s.initial, frame, mut streams)? }
         if values.len() < n.targets.len() { fail problem("${n.op} produced too few outputs") }
         let j: u64 = 0
         for y in move values {
             if j < n.targets.len() && n.targets[j] != 0 {
                 // Floating point kernels accumulate in double precision. Round
                 // to the declared element format between graph nodes.
-                if y.dtype.is_float() && !(y.dtype is .Double) {
-                    for v in mut y.f { v = narrow_float(y.dtype, v) }
-                }
+                finalize_value(mut y)
                 frame[n.targets[j]] = move y
             }
             j += 1
         }
+        if streams.profile { record_step(mut streams, n, start) }
         for id in n.release { frame[id] = Tensor {} }
     }
     let outputs: Map<str, Tensor> = Map.new()

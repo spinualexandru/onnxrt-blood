@@ -109,13 +109,16 @@ priv fn centered(x: Tensor, zero: Tensor, by_filter: bool, by_column: bool) -> T
     y
 }
 
-priv fn quantized_product(n: Node, a: Vec<view Tensor>) -> Tensor fails { Error } {
-    let conv = n.op == "ConvInteger" || n.op == "QLinearConv"
-    let scaled = n.op.starts_with("QLinear")
+priv fn quantized_product(n: Node, a: Vec<view Tensor>) -> Tensor needs { CpuSchedule } fails { Error } {
+    let ms = n.op == "com.microsoft.QLinearConv"
+    let conv = n.op == "ConvInteger" || n.op == "QLinearConv" || ms
+    let scaled = ms || n.op.starts_with("QLinear")
+    let last = ms && int_attr(n, "channels_last", 0) != 0
     let x = centered(a[0], a[2], false, false)?
+    if last { x = reorder_channels(x, false)? }
     let w = if scaled { centered(a[3], a[5], conv, !conv)? } else { centered(a[1], a[3], conv, !conv)? }
     let op = if conv { "Conv" } else { "MatMul" }
-    let step = Node { op, attrs: n.attrs.clone(), sources: [1, 2] }
+    let step = Node { op, threads: n.threads, attrs: n.attrs.clone(), sources: [1, 2] }
     let args: Vec<view Tensor> = []
     let left: view Tensor = x
     let right: view Tensor = w
@@ -143,5 +146,6 @@ priv fn quantized_product(n: Node, a: Vec<view Tensor>) -> Tensor fails { Error 
         let scaled_sum = (sums.f[j] + bias).to_f32() * multiplier
         y.i[j] = quantum(y.dtype, scaled_sum.to_f64(), a[7].i[0])?
     }
+    if last { return reorder_channels(y, true)? }
     y
 }

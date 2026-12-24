@@ -22,16 +22,30 @@ def main():
     named = f"features={root / 'features.json'}"
     out = json.loads(run("run", model, named))
     assert out == json.loads(run("run", model, root / "features.pb"))
+    assert out == json.loads(run("run", model, "--no-optimize", named))
     assert out["classes"] == {"type": "int64", "shape": [2], "data": [0, 1]}
     assert out["probabilities"]["shape"] == [2, 2]
     selected = json.loads(run("run", model, "--fetch", "classes", named))
     assert selected == {"classes": out["classes"]}
+    assert "thread count" in run("run", model, "--threads", "0", named, ok=False)
+    assert "invalid random seed" in run("run", model, "--seed", "-1", named, ok=False)
+    assert "no training algorithm" in run("train", model, named, ok=False)
     assert "missing input" in run("run", model, ok=False)
     assert "duplicate input" in run("run", model, named, named, ok=False)
     assert "unknown input" in run("run", model, "invalid=x", ok=False)
     assert "unknown output" in run("run", model, named, "--fetch", "bogus", ok=False)
     with tempfile.TemporaryDirectory() as work:
         path = Path(work)
+        profile = path / "trace.json"
+        report = json.loads(run("inspect", model, "--json"))
+        assert report["steps"] == ["Gemm", "Softmax", "ArgMax"]
+        assert report["inputs"][0]["kind"] == "tensor"
+        assert out == json.loads(run("run", model, "--profile", profile, named))
+        trace = json.loads(profile.read_text())
+        assert [e["args"]["op_name"] for e in trace] == report["steps"]
+        assert all(e["ts"] >= 0 and e["dur"] >= 0 and e["ph"] == "X" for e in trace)
+        run("run", model, "--profile", profile, "--fetch", "probabilities", named)
+        assert len(json.loads(profile.read_text())) == 2
         run("run", model, "--out", path, named)
         assert {file.name for file in path.glob("*.pb")} == {"output_0.pb", "output_1.pb"}
         for data in ('{"shape":[1,2],"data":[2,3]}', '{"shape":[-1],"data":[]}',

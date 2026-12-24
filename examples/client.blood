@@ -6,7 +6,7 @@ pub fn classify(model: [u8]) -> Vec<i64> fails { onnxrt.Error } {
     let features = onnxrt.Tensor.from_f32([2, 3], [1.0, 0.0, 1.0, 0.0, 2.0, -1.0])?
     let feeds: Map<str, onnxrt.Tensor> = Map.new()
     feeds.insert("features", move features)
-    let outputs = session.run_selected(move feeds, ["classes"])?
+    let outputs = session.run(move feeds)?
     let .Some(classes) = outputs.get_view("classes") else {
         fail onnxrt.Error { message: "expected the classes output" }
     }

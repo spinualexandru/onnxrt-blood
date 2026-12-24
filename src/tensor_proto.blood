@@ -35,6 +35,14 @@ priv fn from_raw(dtype: DType, move shape: Vec<u64>, raw: [u8]) -> Tensor fails 
         let p = j * width
         if compact(dtype) { y.f[j] = float_value(dtype, raw[p].to_u64()); continue }
         match dtype {
+            .Complex64 => {
+                y.f[j] = std.f32.from_bits(std.bytes.load_u32_le(raw, p)).to_f64()
+                y.im[j] = std.f32.from_bits(std.bytes.load_u32_le(raw, p + 4)).to_f64()
+            },
+            .Complex128 => {
+                y.f[j] = std.f64.from_bits(std.bytes.load_u64_le(raw, p))
+                y.im[j] = std.f64.from_bits(std.bytes.load_u64_le(raw, p + 8))
+            },
             .Float => y.f[j] = std.f32.from_bits(std.bytes.load_u32_le(raw, p)).to_f64(),
             .Double => y.f[j] = std.f64.from_bits(std.bytes.load_u64_le(raw, p)),
             .Float16 => y.f[j] = std.f16.from_bits(std.bytes.load_u16_le(raw, p)).to_f64(),
@@ -57,6 +65,7 @@ priv fn parse_tensor(data: [u8], blobs: Map<str, Vec<u8>>) -> (str, Tensor) fail
     let name = ""
     let dims: Vec<i64> = []
     let dtype: DType = .Undefined
+    let strings: Vec<str> = []
     let floats: Vec<f32> = []
     let doubles: Vec<f64> = []
     let ints: Vec<i64> = []
@@ -72,6 +81,7 @@ priv fn parse_tensor(data: [u8], blobs: Map<str, Vec<u8>>) -> (str, Tensor) fail
             3 => fail problem("segmented tensors are unsupported"),
             4 => r.read_repeated_float(data, field, mut floats)?,
             5 => r.read_repeated_int32(data, field, mut small)?,
+            6 => strings.push(r.string(data, field)?),
             7 => r.read_repeated_int64(data, field, mut ints)?,
             8 => name = r.string(data, field)?,
             9 => {
@@ -97,17 +107,30 @@ priv fn parse_tensor(data: [u8], blobs: Map<str, Vec<u8>>) -> (str, Tensor) fail
     if dtype is .Undefined { fail problem("tensor '$name' has no element type") }
     let typed = floats.len() + doubles.len() + ints.len() + unsigned.len() + small.len()
     if (raw.is_some() || external) && typed > 0 { fail problem("mixed typed and raw tensor data") }
-    if (!floats.is_empty() && !(dtype is .Float)) || (!doubles.is_empty() && !(dtype is .Double)) ||
+    if (!floats.is_empty() && !(dtype is .Float | .Complex64)) || (!doubles.is_empty() && !(dtype is .Double | .Complex128)) ||
         (!ints.is_empty() && !(dtype is .Int64)) || (!unsigned.is_empty() && !(dtype is .UInt32 | .UInt64)) ||
-        (!small.is_empty() && dtype is .Float | .Double | .Int64 | .UInt32 | .UInt64) {
+        (!small.is_empty() && dtype is .Float | .Double | .Complex64 | .Complex128 | .Int64 | .UInt32 | .UInt64) {
         fail problem("tensor data does not match $dtype")
     }
+    if dtype is .String {
+        if raw.is_some() || external || typed != 0 { fail problem("string tensors require string_data") }
+        return (name, Tensor.from_strings(move shape, move strings)?)
+    }
+    if !strings.is_empty() { fail problem("string_data on non-string tensor") }
     if external {
         if raw.is_some() { fail problem("both external and embedded tensor data") }
         return (name, external_tensor(blobs, meta, dtype, move shape)?)
     }
     if raw is .Some(field) {
         return (name, from_raw(dtype, move shape, r.bytes_view(data, field)?)?)
+    }
+    if dtype.is_complex() {
+        if dtype is .Complex64 { doubles = [v.to_f64() for v in floats] }
+        let count_values = count(shape)?
+        if doubles.len() != count_values * 2 { fail problem("invalid complex element count") }
+        let re = [doubles[2 * j] for j in 0..count_values]
+        let im = [doubles[2 * j + 1] for j in 0..count_values]
+        return (name, Tensor.from_complex(dtype, move shape, move re, move im)?)
     }
     if dtype is .Float { return (name, Tensor.from_f32(move shape, floats)?) }
     if dtype is .Double { return (name, Tensor.from_floats(dtype, move shape, move doubles)?) }
@@ -146,10 +169,31 @@ pub fn Tensor.decode(data: [u8]) -> Tensor fails { Error } {
 
 /// Serialize a standalone TensorProto using little-endian raw_data.
 pub fn Tensor.encode(x: Tensor, name: str) -> Vec<u8> {
+    if !(x.kind is .Dense) { return encode_container(x, name) }
     let w = proto.Writer.new()
     for d in x.dims { w.present_int64(1, d.to_i64()) }
     w.int64(2, x.dtype.code())
     w.string(8, name)
+    if x.dtype is .String {
+        for v in x.s { w.present_string(6, v) }
+        return proto.Writer.finish(move w)
+    }
+    w.present_bytes(9, raw_bytes(x))
+    proto.Writer.finish(move w)
+}
+
+/// Load contiguous little-endian lanes in ONNX raw_data format.
+pub fn Tensor.from_raw_data(dtype: DType, move shape: Vec<u64>, data: [u8]) -> Tensor fails { Error } {
+    if dtype is .Undefined | .String { fail problem("expected a fixed-width tensor type") }
+    from_raw(dtype, move shape, data)?
+}
+
+pub fn Tensor.raw_data(x: Tensor) -> Vec<u8> fails { Error } {
+    if !(x.kind is .Dense) || x.dtype is .String | .Undefined { fail problem("expected a fixed-width dense tensor") }
+    raw_bytes(x)
+}
+
+priv fn raw_bytes(x: Tensor) -> Vec<u8> {
     let pack = packing(x.dtype)
     if pack > 1 {
         let bytes = Vec.filled<u8>((x.len() + pack - 1) / pack, 0)
@@ -159,10 +203,21 @@ pub fn Tensor.encode(x: Tensor, name: str) -> Vec<u8> {
             let code = if compact(x.dtype) { float_code(x.dtype, x.f[j], false, "up") } else { x.i[j].cast_unsigned() }
             bytes[j / pack] |= ((code & mask) << (j % pack * bits)).to_u8()
         }
-        w.present_bytes(9, bytes)
-        return proto.Writer.finish(move w)
+        return bytes
     }
     let raw = Vec.with_capacity<u8>(x.len() * byte_width(x.dtype))
+    if x.dtype.is_complex() {
+        for j in 0..x.len() {
+            if x.dtype is .Complex64 {
+                raw.push_u32_le(x.f[j].to_f32().to_bits())
+                raw.push_u32_le(x.im[j].to_f32().to_bits())
+            } else {
+                raw.push_u64_le(x.f[j].to_bits())
+                raw.push_u64_le(x.im[j].to_bits())
+            }
+        }
+        return raw
+    }
     for value in x.f {
         if compact(x.dtype) { raw.push(float_code(x.dtype, value, false, "up").to_u8()); continue }
         match x.dtype {
@@ -182,8 +237,7 @@ pub fn Tensor.encode(x: Tensor, name: str) -> Vec<u8> {
             _ => raw.push_u64_le(bits),
         }
     }
-    w.present_bytes(9, raw)
-    proto.Writer.finish(move w)
+    raw
 }
 
 // External file names are opaque keys, never paths opened by the decoder.

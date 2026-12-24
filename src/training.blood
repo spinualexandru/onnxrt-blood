@@ -1,0 +1,108 @@
+namespace onnxrt
+
+// The preview training operators group tensors by role, so parameter k
+// and its gradient are separated by an entire block of parameters.
+priv fn optimizer(n: Node, a: Vec<view Tensor>) -> Vec<Tensor> fails { Error } {
+    let adam = n.op.ends_with(".Adam")
+    let momentum = n.op.ends_with(".Momentum")
+    let stride: u64 = if adam { 4 } else { 3 }
+    let size = (n.sources.len() - 2) / stride
+    if size == 0 || (n.sources.len() - 2) % stride != 0 || n.targets.len() != (stride - 1) * size {
+        fail problem("invalid parameter and optimizer state counts")
+    }
+    require_float(a[0])?
+    if a[0].len() != 1 { fail problem("expected a scalar learning rate") }
+    let rate = a[0].f[0]
+    let t = scalar_int(a[1])?
+    if t < 0 { fail problem("negative training step") }
+    let alpha = float_attr(n, "alpha", 0.9)
+    let beta = float_attr(n, "beta", 0.999)
+    let eps = float_attr(n, "epsilon", 1e-6)
+    let reg = float_attr(n, "norm_coefficient", 0.0)
+    let post = float_attr(n, "norm_coefficient_post", 0.0)
+    let mode = text_attr(n, "mode", "standard")
+    if adam && t > 0 {
+        rate *= (1.0 - beta.pow(t.to_f64())).sqrt() / (1.0 - alpha.pow(t.to_f64()))
+    } else if momentum {
+        if t == 0 { beta = 1.0 }
+        if mode != "standard" && mode != "nesterov" { fail problem("invalid momentum mode") }
+    } else if !adam {
+        rate /= 1.0 + t.to_f64() * float_attr(n, "decay_factor", 0.0)
+    }
+    let out = Vec.filled(n.targets.len(), Tensor {})
+    for k in 0..size {
+        let x = a[2 + k]
+        for j in 0..stride {
+            let v = a[2 + j * size + k]
+            require_float(v)?
+            if x.dims != v.dims { fail problem("optimizer shape mismatch") }
+            if j != 1 {
+                let idx = if j == 0 { k } else { (j - 1) * size + k }
+                out[idx] = zeros(v.dtype, v.dims.clone())?
+            }
+        }
+        let grad = a[2 + size + k]
+        let prev = a[2 + 2 * size + k]
+        for i in 0..x.len() {
+            let g = grad.f[i] + reg * x.f[i]
+            if momentum {
+                let v = alpha * prev.f[i] + beta * g
+                let update = if mode == "nesterov" { g + alpha * v } else { v }
+                out[size + k].f[i] = v
+                out[k].f[i] = x.f[i] - rate * update
+            } else if adam {
+                let v = alpha * prev.f[i] + (1.0 - alpha) * g
+                let h = beta * a[2 + 3 * size + k].f[i] + (1.0 - beta) * g * g
+                out[size + k].f[i] = v
+                out[2 * size + k].f[i] = h
+                out[k].f[i] = (1.0 - post) * (x.f[i] - rate * v / (h.sqrt() + eps))
+            } else {
+                let h = prev.f[i] + g * g
+                out[size + k].f[i] = h
+                out[k].f[i] = x.f[i] - rate * g / (h.sqrt() + eps)
+            }
+        }
+    }
+    out
+}
+
+priv fn normalize_channels(n: Node, a: Vec<view Tensor>) -> Vec<Tensor> fails { Error } {
+    if n.op != "BatchNormalization" || (int_attr(n, "training_mode", 0) == 0 && (n.version >= 14 || n.targets.len() == 1)) {
+        if n.targets.len() != 1 { fail problem("inference normalization has one output") }
+        return [channel_norm(n, a)?]
+    }
+    let x = a[0]
+    require_float(x)?
+    if x.dims.len() < 2 || x.len() == 0 { fail problem("expected a nonempty batch with channels") }
+    let channels = x.dims[1]
+    let width = product(x.dims.view_of()[2..x.dims.len()])
+    let samples = (x.len() / channels).to_f64()
+    for j in 1..5 {
+        require_float(a[j])?
+        if a[j].len() != channels { fail problem("invalid normalization parameter shape") }
+    }
+    let mean = zeros(a[3].dtype, [channels])?
+    let variance = zeros(a[4].dtype, [channels])?
+    let running_mean = a[3].to_owned()
+    let running_var = a[4].to_owned()
+    let y = zeros(x.dtype, x.dims.clone())?
+    for j in 0..x.len() { mean.f[j / width % channels] += x.f[j] }
+    for v in mut mean.f { v /= samples }
+    for j in 0..x.len() {
+        let c = j / width % channels
+        let d = x.f[j] - mean.f[c]
+        variance.f[c] += d * d
+    }
+    let m = float_attr(n, "momentum", 0.9)
+    let eps = float_attr(n, "epsilon", 0.00001)
+    for c in 0..channels {
+        variance.f[c] /= samples
+        running_mean.f[c] = m * a[3].f[c] + (1.0 - m) * mean.f[c]
+        running_var.f[c] = m * a[4].f[c] + (1.0 - m) * variance.f[c]
+    }
+    for j in 0..x.len() {
+        let c = j / width % channels
+        y.f[j] = a[1].f[c] * (x.f[j] - mean.f[c]) / (variance.f[c] + eps).sqrt() + a[2].f[c]
+    }
+    [move y, move running_mean, move running_var, move mean, move variance]
+}

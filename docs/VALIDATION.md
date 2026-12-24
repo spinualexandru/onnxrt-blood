@@ -1,72 +1,81 @@
-# CPU validation
+# Validation results
 
-Tested on Linux x86-64 with Blood 0.0.22, Clang 21.1.8, Python 3.12, ONNX 1.20.1, NumPy 2.5.5 and Microsoft ONNX Runtime 1.24.4. The Python tools run in separate processes to generate test inputs and compare results. The release executable loads and evaluates each model independently in Blood.
+The Blood executable ran **all 1,793 data sets** in the pinned ONNX backend suite. It matched 1,773 saved outputs within tolerance. In a separate comparison against Microsoft ONNX Runtime, it matched **1,525 of 1,537** available CPU results. The two comparisons overlap.
+
+Tests ran on Linux x86-64 with Blood 0.0.22, Clang 21.1.8, Python 3.12, ONNX 1.20.1, NumPy 2.5.5 and Microsoft ONNX Runtime 1.24.4. Python generates inputs and compares results in separate processes. The release executable loads and evaluates each model independently in Blood.
+
+## ONNX backend results
+
+One case is one input data set for a packaged model. All original models ran without a rejection, crash or timeout. The last three columns explain the cases that differed from the saved outputs. Each row adds up to the number of cases in that suite.
+
+| Suite | Cases | Matched saved outputs | Matched Microsoft only | Matched ONNX evaluator only | Matched seeded replay |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Operator nodes | 1,653 | 1,633 | 11 | 5 | 4 |
+| PyTorch converted | 82 | 82 | 0 | 0 | 0 |
+| PyTorch operators | 35 | 35 | 0 | 0 | 0 |
+| Simple graphs | 23 | 23 | 0 | 0 | 0 |
+| **Total** | **1,793** | **1,773** | **11** | **5** | **4** |
+
+The second sweep asked [Microsoft's CPU provider](../tests/oracle.py) to run the same models and inputs. It used one intra-op thread and one inter-op thread. The provider or Python binding could not run 256 cases due to loading errors, unavailable kernels or unsupported data types. Of those, 247 matched saved outputs, five matched the ONNX evaluator and four matched seeded replay.
+
+| Suite | Matched Microsoft | Outside tolerance | CPU comparison unavailable |
+| --- | ---: | ---: | ---: |
+| Operator nodes | 1,421 | 12 | 220 |
+| PyTorch converted | 59 | 0 | 23 |
+| PyTorch operators | 24 | 0 | 11 |
+| Simple graphs | 21 | 0 | 2 |
+| **Total** | **1,525** | **12** | **256** |
+
+### How outputs are compared
+
+The [harness](../tests/backend.py) checks output count, data type, shape, sequence order, map keys and optional presence. Integers, strings and booleans require exact equality. Float4 and float8 use exact decoded numeric equality. Other floats use `abs(actual - expected) <= atol + rtol * abs(expected)`, allowing matching NaNs. Float16 and bfloat16 use `rtol=0.002` and `atol=0.001`. Float32 and float64 use `rtol=0.0001` and `atol=0.00001`. Each backend CLI invocation has a 30-second timeout.
+
+### Where the references differ
+
+- Eight DFT and STFT cases matched the saved outputs and exceeded the Microsoft CPU tolerance near zero. The largest observed absolute difference at these positions was about 2.37e-4. The Blood transforms accumulate in float64.
+- Four training-mode Dropout cases matched the saved outputs. Microsoft's CPU provider drew different masks.
+- Eleven cases agreed with Microsoft despite differing from the saved outputs. They include four signed QLinearMatMul cases with saturation, two Resize cases with fractional scales and aligned corners, two causal Attention cases with optional masked score outputs, and one each for AveragePool, bicubic GridSample and MaxUnpool with a specified output shape.
+- Two RoiAlign cases, two explicitly seeded Bernoulli cases and one multi-parameter Adam case agreed with the ONNX reference evaluator on the original models. These differed from the saved outputs and lacked a direct Microsoft CPU comparison.
+- Four unseeded Bernoulli cases include a particular random draw as the saved output. Blood ran the original model with its default seed. The harness set seed zero on a copy for the Python reference evaluator. All four outputs matched this replay. They remain separate from both the saved-output and direct CPU match totals.
+
+The [case list](../tests/baseline.json) identifies each exception. These totals describe the fixtures distributed in the ONNX wheel. They cannot predict compatibility with an arbitrary model or every combination of attributes, opsets and data types.
+
+## Whole-model results
+
+The table gives the largest absolute difference across all final output elements, relative to Microsoft's CPU provider running the original model. Each network received one reproducible float32 input drawn from a uniform distribution with NumPy seed 42. A dynamic input dimension defaults to one. All four exports use the same input and reference output.
+
+| Model | Output shape | Original ONNX | Extended ONNX | Extended ORT | Fully optimized ORT |
+| --- | --- | ---: | ---: | ---: | ---: |
+| MNIST 12 | 1 × 10 | 5.96e-7 | 7.15e-7 | 7.15e-7 | 7.15e-7 |
+| MNIST 12, INT8 | 1 × 10 | 0 | 0 | 0 | 0 |
+| MobileNetV2 12 | 1 × 1000 | 4.08e-6 | 4.08e-6 | 4.08e-6 | 4.29e-6 |
+| MobileNetV2 12, INT8 | 1 × 1000 | 0 | 0 | 0 | 0 |
+| SqueezeNet 1.1, opset 7 | 1 × 1000 | 3.81e-6 | 3.81e-6 | 3.81e-6 | 3.81e-6 |
+
+The extended and fully optimized files use Microsoft's `ORT_ENABLE_EXTENDED` and `ORT_ENABLE_ALL` settings respectively. The full exports use the exporting CPU's NCHWc block width where applicable. These results cover all 20 model files with a four-worker limit in Blood. They measure numerical agreement on one input per network. They provide no estimate of dataset accuracy or throughput.
 
 ## Reproduce the checks
 
-From the source root, with Blood, Clang, Make and `uv` installed, run
+From the repository root with Blood, Clang, Make and `uv` installed, run
 
 ```sh
 blood pkg fetch
 make test
 blood test --guard
 make verify
-make models
 ```
 
-- **Native tests** — All 32 tests passed in development, guarded and release modes. The same 32 passed separately with AddressSanitizer and UndefinedBehaviorSanitizer in a clean source extraction. To repeat these optional checks, run `blood test --asan` and `blood test --ubsan` with a matching Clang compiler-rt installation. The suite covers tensor encodings, shapes, session reuse, output pruning, error handling, kernel edge cases and numerical regressions. Type checking passed. Lint emitted one advisory about the size of the copyable `proto.Reader` struct in the pinned dependency.
-- **CLI** — [cli.py](../tests/cli.py) checks inspection, JSON and TensorProto equivalence, selected and multiple outputs, rejected feeds and malformed input.
-- **Generated models** — [reference.py](../tests/reference.py) compares a classifier with batch sizes 1, 2 and 17, a model with two external initializers sharing a file, grouped residual convolution, an attention block with two outputs and both branches of a graph with captured values. Separate tests exercise each of the 11 Microsoft-domain fused operators listed in [operator coverage](OPERATORS.md). All passed.
-- **ONNX backend** — [backend.py](../tests/backend.py) runs each locally packaged `model.onnx` with each of its `test_data_set_*` directories. The two sweeps use saved outputs and the Microsoft CPU provider respectively. [coverage.py](../tests/coverage.py) checks the exceptions against [the pinned baseline](../tests/baseline.json). It writes `build/verified/cases.csv` with both outcomes per case, alongside the detailed `backend.json` and `ort.json` reports.
-- **Model Zoo** — The optional `make models` command downloads five models, verifies their [file digests](../tests/model_zoo.py), and evaluates the originals and extra ONNX exports produced by Microsoft's `ORT_ENABLE_EXTENDED` optimizer. It uses a temporary directory for the optimized files.
+- All 47 Blood tests passed in development, guarded and release builds. The same 47 passed with AddressSanitizer and UndefinedBehaviorSanitizer in a clean source extraction. Repeat with `blood test --asan` and `blood test --ubsan` using a matching compiler-rt installation. Type checking and lint passed. Lint emitted advisories in the pinned Blood dependencies.
+- [CLI checks](../tests/cli.py) exercise input validation, selected outputs, profiling and the inspection report. [Reference comparisons](../tests/reference.py) cover varying batch sizes, shared external weights, residual convolution, attention, nested branches and 11 Microsoft fusions.
+- [Additional tests](../tests/extended.py) cover ML predictors, maps, local functions, sparse values, ORT files, metadata, sampling and training. Three-way CPU partitioning returned byte-identical results to serial execution on four models. Six training steps followed by a save, reload and six more steps produced the same model bytes as 12 consecutive steps. Microsoft's CPU runtime also loaded the checkpoint and evaluated its inference graph.
+- [Transformer tests](../tests/transformers.py) exercise 11 cases. Eight use the Microsoft CPU reference. Three use independent formulas for BiasSoftmax, BiasSplitGelu and GemmFastGelu.
+- The backend checks use [pinned packages](../tests/requirements.txt). They write `build/verified/backend.json`, `ort.json` and `cases.csv`. The [coverage check](../tests/coverage.py) fails on unexpected differences, rejections, crashes, timeouts or a fall in the direct match count.
 
-The test targets use the [pinned packages](../tests/requirements.txt). For a focused run in an environment containing those packages, use `python tests/backend.py build/onnxrt -k test_matmul`. Add `--ort` for direct comparison with Microsoft or `--strict` to require every selected case to pass the chosen comparison.
+### Optional tests
 
-## Backend results
+- `make models` downloads five Model Zoo files, verifies their [digests](../tests/model_zoo.py) and checks each original plus the two extended exports. Use `make models THREADS=4 NCHWC_BLOCK=16` to include fully optimized exports on a machine that produces 16-channel blocks. Substitute 8 when appropriate. The weights remain separate from the distribution.
+- `make test-client` installs the current Git commit into a separate Blood application and runs the classifier with no dependency capability grants. This check uses the committed package and needs a local Git checkout.
+- `make test-native` tests the [Linux C adapter](NATIVE.md), including four concurrent callers sharing a session, an 8,192-row parallel batch, reusable bindings, caller-provided buffers and recovery from invalid inputs.
+- `make test-vulkan` checks all 12 supported float32 operations against Microsoft CPU results and verifies the dispatch count. Tests used Mesa lavapipe on llvmpipe. No physical GPU was available.
 
-**1,675 of 1,793 cases executed** and 118 returned a diagnostic. Every completed case agreed with at least one of the saved outputs, Microsoft CPU results or the ONNX reference evaluator. Neither sweep produced a crash or a timeout. The unit of coverage is an input data set, so operators with more fixtures contribute more cases. These counts do not measure the percentage of arbitrary models the library can run.
-
-| Suite | Total | Matched saved outputs | Matched Microsoft only | Matched ONNX evaluator only | Rejected |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Operator nodes | 1,653 | 1,538 | 11 | 2 | 102 |
-| PyTorch converted | 82 | 82 | 0 | 0 | 0 |
-| PyTorch operators | 35 | 35 | 0 | 0 | 0 |
-| Simple graphs | 23 | 7 | 0 | 0 | 16 |
-| **Total** | **1,793** | **1,662** | **11** | **2** | **118** |
-
-The second sweep used the same cases and inputs. It asked [Microsoft's CPU provider](../tests/oracle.py) to execute the unmodified model whenever Blood returned outputs. **1,435 of the 1,443 direct comparisons matched**. The eight differences are described below. The two sweeps overlap.
-
-| Suite | Matched Microsoft | Outside tolerance | CPU comparison unavailable | Rejected by Blood |
-| --- | ---: | ---: | ---: | ---: |
-| Operator nodes | 1,345 | 8 | 198 | 102 |
-| PyTorch converted | 59 | 0 | 23 | 0 |
-| PyTorch operators | 24 | 0 | 11 | 0 |
-| Simple graphs | 7 | 0 | 0 | 16 |
-| **Total** | **1,435** | **8** | **232** | **118** |
-
-The 232 unavailable comparisons include missing provider kernels, model-loading errors and data types that the Python binding cannot transport. Of those, 230 matched the saved outputs and two matched the ONNX reference evaluator. The harness records a provider exception separately from an output difference. It uses one intra-op and one inter-op thread for the comparison provider and a 30-second timeout for each backend CLI invocation.
-
-### Comparison rules
-
-Output count, data type and shape must agree. Integers and booleans require exact equality. Float4 and float8 use exact decoded numeric equality. Other floats use `abs(actual - expected) <= atol + rtol * abs(expected)`, with matching NaNs allowed. Float16 and bfloat16 use `rtol=0.002` and `atol=0.001`. Float32 and float64 use `rtol=0.0001` and `atol=0.00001`.
-
-### Where the references differ
-
-- **Eight DFT and STFT cases** matched the saved ONNX outputs. They exceeded the direct CPU tolerance at near-zero values. At the failing positions, the largest absolute Blood value was below 1.2e-13 and the largest absolute difference from the CPU provider was about 2.37e-4. The Fourier implementation accumulates in float64. The ordinary comparison tolerances remain in force.
-- **Eleven cases** agreed with Microsoft despite differing from saved outputs. They cover four signed QLinearMatMul cases with saturation, two Resize cases with fractional scales and aligned corners, two causal Attention cases with optional masked score outputs, and one each for AveragePool, bicubic GridSample and MaxUnpool with a specified output shape.
-- **Two RoiAlign cases** differed from the saved four-decimal outputs. The pinned CPU provider could not execute those opset-22 graphs. On the original models the ONNX reference evaluator agreed with Blood to within 3e-7 absolute error.
-- **118 rejections** include string tensors, sequences and optional types, image decoding, text vectorization, random and training-mode operators, an older Scan signature and unsupported domain imports. See [the full case list](../tests/baseline.json) for exact identifiers. New rejections, unexpected reference differences, crashes and timeouts fail verification.
-
-## Whole-model results
-
-The table gives the largest absolute difference across all final output elements, relative to the Microsoft CPU provider running the original model. Each network received a reproducible float32 input drawn from a uniform distribution using NumPy seed 42. A dynamic input dimension defaults to one. The optimized column uses the identical input and reference output.
-
-| Model | Output shape | Original ONNX | Optimized ONNX |
-| --- | --- | ---: | ---: |
-| MNIST 12 | 1 × 10 | 5.96e-7 | 7.15e-7 |
-| MNIST 12, INT8 | 1 × 10 | 0 | 0 |
-| MobileNetV2 12 | 1 × 1000 | 4.08e-6 | 4.08e-6 |
-| MobileNetV2 12, INT8 | 1 × 1000 | 0 | 0 |
-| SqueezeNet 1.1, opset 7 | 1 × 1000 | 3.81e-6 | 3.81e-6 |
-
-These are numerical checks on one input per network. They establish neither dataset accuracy nor throughput. The Model Zoo weights are fetched separately and are excluded from the distribution.
+[Back to the quickstart](../README.md) · [Operator compatibility](OPERATORS.md)

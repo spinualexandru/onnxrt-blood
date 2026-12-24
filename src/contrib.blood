@@ -39,10 +39,11 @@ priv fn contrib(n: Node, a: Vec<view Tensor>) -> Tensor fails { Error } {
     } else if n.op == "com.microsoft.QLinearSoftmax" {
         softmax(Node { op: "Softmax", version: int_attr(n, "opset", 13), attrs: n.attrs.clone() }, x)?
     } else {
-        if int_attr(n, "channels_last", 0) != 0 { fail problem("only channels-first pooling is supported") }
+        let last = int_attr(n, "channels_last", 0) != 0
+        if last { x = reorder_channels(x, false)? }
         let op = if n.op.ends_with("GlobalAveragePool") { "GlobalAveragePool" } else { "AveragePool" }
         let pooled = pool(Node { op, attrs: n.attrs.clone() }, x)?
-        pooled.pop() ?? Tensor {}
+        if last { reorder_channels(pooled[0], true)? } else { pooled.pop() ?? Tensor {} }
     }
     let y = zeros(t, result.dims.clone())?
     for j in 0..y.len() { y.i[j] = quantum(t, result.f[j] / scale, zero)? }

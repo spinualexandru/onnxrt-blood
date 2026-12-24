@@ -8,7 +8,7 @@ priv fn condition(x: Tensor) -> bool fails { Error } {
     x.i[0] != 0
 }
 
-priv fn invoke(n: Node, a: Vec<view Tensor>, body: InferenceSession, move inputs: Vec<Tensor>) -> Vec<Tensor> fails { Error } {
+priv fn invoke(n: Node, a: Vec<view Tensor>, body: InferenceSession, move inputs: Vec<Tensor>, mut streams: Streams) -> Vec<Tensor> needs { ExecutionProvider, TraceClock, CpuSchedule } fails { Error } {
     if inputs.len() != body.inputs.len() { fail problem("subgraph input count mismatch") }
     let feeds: Map<str, Tensor> = Map.new()
     let j: u64 = 0
@@ -22,7 +22,10 @@ priv fn invoke(n: Node, a: Vec<view Tensor>, body: InferenceSession, move inputs
             feeds.insert(name.clone(), a[n.inputs.len() + k].to_owned())
         }
     }
-    let outputs = body.run(move feeds)?
+    let parent = streams.scope.clone()
+    streams.scope = "${parent}/${n.outputs[0]}"
+    let outputs = evaluate(body, move feeds, [], mut streams)?
+    streams.scope = move parent
     let result: Vec<Tensor> = []
     for info in body.outputs {
         let .Some(y) = outputs.remove(info.name) else { fail problem("missing subgraph output '${info.name}'") }
@@ -31,11 +34,11 @@ priv fn invoke(n: Node, a: Vec<view Tensor>, body: InferenceSession, move inputs
     result
 }
 
-priv fn branch(n: Node, a: Vec<view Tensor>) -> Vec<Tensor> fails { Error } {
+priv fn branch(n: Node, a: Vec<view Tensor>, mut streams: Streams) -> Vec<Tensor> needs { ExecutionProvider, TraceClock, CpuSchedule } fails { Error } {
     let index: u64 = if condition(a[0])? { 0 } else { 1 }
     let body = n.bodies[index]
     if body.outputs.len() != n.outputs.len() { fail problem("branch output count mismatch") }
-    invoke(n, a, body, [])?
+    invoke(n, a, body, [], mut streams)?
 }
 
 // Accumulate contiguous slices along a new leading dimension. Rank, dtype
@@ -56,8 +59,10 @@ priv fn append_slice(mut dst: Tensor, move value: Tensor) fails { Error } {
     }
     dst.dims[0] += 1
     count(dst.dims)?
+    for v in value.s { dst.s.push(v.clone()) }
     for v in value.i { dst.i.push(v) }
     for v in value.f { dst.f.push(v) }
+    for v in value.im { dst.im.push(v) }
 }
 
 priv fn finish_scan(move value: Tensor, info: ValueInfo) -> Tensor fails { Error } {
@@ -68,7 +73,7 @@ priv fn finish_scan(move value: Tensor, info: ValueInfo) -> Tensor fails { Error
     zeros(info.dtype, move shape)?
 }
 
-priv fn loop_body(n: Node, a: Vec<view Tensor>) -> Vec<Tensor> fails { Error } {
+priv fn loop_body(n: Node, a: Vec<view Tensor>, mut streams: Streams) -> Vec<Tensor> needs { ExecutionProvider, TraceClock, CpuSchedule } fails { Error } {
     let body = n.bodies[0]
     if n.inputs.len() < 2 { fail problem("Loop needs trip count and condition slots") }
     let states = n.inputs.len() - 2
@@ -89,7 +94,7 @@ priv fn loop_body(n: Node, a: Vec<view Tensor>) -> Vec<Tensor> fails { Error } {
         let args: Vec<Tensor> = [Tensor.from_ints(.Int64, [], [iter])?, Tensor.from_ints(.Bool, [], [1])?]
         for value in move carried { args.push(move value) }
         carried = []
-        let result = invoke(n, a, body, move args)?
+        let result = invoke(n, a, body, move args, mut streams)?
         let j: u64 = 0
         for value in move result {
             if j == 0 { active = condition(value)? }
@@ -119,8 +124,8 @@ priv fn scan_slice(x: Tensor, axis: u64, step: u64) -> Tensor fails { Error } {
     y
 }
 
-priv fn scan_body(n: Node, a: Vec<view Tensor>) -> Vec<Tensor> fails { Error } {
-    if n.version < 9 { fail problem("Scan requires opset 9 or later") }
+priv fn scan_body(n: Node, a: Vec<view Tensor>, mut streams: Streams) -> Vec<Tensor> needs { ExecutionProvider, TraceClock, CpuSchedule } fails { Error } {
+    if n.version == 8 { return batched_scan(n, a, mut streams)? }
     let body = n.bodies[0]
     let inputs = int_attr(n, "num_scan_inputs", 0)
     if inputs <= 0 || inputs > n.inputs.len().to_i64() { fail problem("invalid num_scan_inputs") }
@@ -151,7 +156,7 @@ priv fn scan_body(n: Node, a: Vec<view Tensor>) -> Vec<Tensor> fails { Error } {
             let at = if dirs[j] == 0 { step } else { len - 1 - step }
             carried.push(scan_slice(a[states + j], positions[j], at)?)
         }
-        let result = invoke(n, a, body, move carried)?
+        let result = invoke(n, a, body, move carried, mut streams)?
         carried = []
         let j: u64 = 0
         for value in move result {
@@ -180,4 +185,74 @@ priv fn scan_body(n: Node, a: Vec<view Tensor>) -> Vec<Tensor> fails { Error } {
         j += 1
     }
     carried
+}
+
+// Scan-8 has a separate batch dimension. For each sequence only its
+// valid prefix participates in recurrence, including in reverse order.
+priv fn batched_scan(n: Node, a: Vec<view Tensor>, mut streams: Streams) -> Vec<Tensor> needs { ExecutionProvider, TraceClock, CpuSchedule } fails { Error } {
+    let body = n.bodies[0]
+    let num = int_attr(n, "num_scan_inputs", 0)
+    if num < 1 || num >= n.inputs.len().to_i64() { fail problem("invalid Scan input count") }
+    let states = n.inputs.len() - 1 - num.to_u64()
+    let x = a[1 + states]
+    if x.dims.len() < 2 || body.inputs.len() + 1 != n.inputs.len() || n.outputs.len() < states ||
+        body.outputs.len() != n.outputs.len() { fail problem("invalid batched Scan signature") }
+    let batch = x.dims[0]
+    let time = x.dims[1]
+    let dirs = spatial_attr(n, "directions", num.to_u64(), 0, 0)?
+    for j in 1..n.inputs.len() {
+        let dims = a[j].dims
+        if dims.is_empty() || dims[0] != batch || (j > states && (dims.len() < 2 || dims[1] != time)) {
+            fail problem("inconsistent Scan batch or time dimension")
+        }
+    }
+    if present(n, 0) {
+        require_indices(a[0])?
+        if a[0].len() != batch { fail problem("expected one length per batch element") }
+    }
+    let out = Vec.filled(n.outputs.len(), Tensor {})
+    for row in 0..batch {
+        let length = if present(n, 0) { a[0].i[row] } else { time.to_i64() }
+        if length < 0 || length > time.to_i64() { fail problem("invalid Scan sequence length") }
+        let carried = [scan_slice(a[j + 1], 0, row)? for j in 0..states]
+        let sequences = [scan_slice(a[states + j + 1], 0, row)? for j in 0..num.to_u64()]
+        let scans = Vec.filled(out.len() - states, Tensor {})
+        for step in 0..length.to_u64() {
+            for j in 0..sequences.len() {
+                let t = if dirs[j] == 0 { step } else { length.to_u64() - step - 1 }
+                carried.push(scan_slice(sequences[j], 0, t)?)
+            }
+            let values = invoke(n, a, body, move carried, mut streams)?
+            carried = []
+            let k: u64 = 0
+            for v in move values {
+                if k < states { carried.push(move v) } else { append_slice(mut scans[k - states], move v)? }
+                k += 1
+            }
+        }
+        let k: u64 = 0
+        for v in move carried { append_slice(mut out[k], move v)?; k += 1 }
+        for v in move scans {
+            let seq = finish_scan(move v, body.outputs[k])?
+            if length.to_u64() < time {
+                let dims = seq.dims.clone()
+                dims[0] = time
+                let padded = zeros(seq.dtype, move dims)?
+                for j in 0..seq.len() { copy_at(mut padded, j, seq, j) }
+                seq = move padded
+            }
+            append_slice(mut out[k], move seq)?
+            k += 1
+        }
+    }
+    if batch == 0 {
+        for k in 0..out.len() {
+            if k < states { out[k] = a[k + 1].to_owned(); continue }
+            let empty = finish_scan(Tensor {}, body.outputs[k])?
+            let shape: Vec<u64> = [0, time]
+            for j in 1..empty.dims.len() { shape.push(empty.dims[j]) }
+            out[k] = zeros(empty.dtype, move shape)?
+        }
+    }
+    out
 }

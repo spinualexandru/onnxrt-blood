@@ -1,10 +1,6 @@
 namespace onnxrt
 
 priv fn dropout(n: Node, a: Vec<view Tensor>) -> Vec<Tensor> fails { Error } {
-    if present(n, 2) {
-        if a[2].len() != 1 || !(a[2].dtype is .Bool) { fail problem("invalid training_mode") }
-        if truth(a[2], 0) { fail problem("training-mode Dropout is unsupported") }
-    }
     let out: Vec<Tensor> = [a[0].to_owned()]
     if n.outputs.len() > 1 {
         out.push(Tensor.from_ints(.Bool, a[0].dims.clone(), Vec.filled(a[0].len(), 1))?)
@@ -62,7 +58,6 @@ priv fn channel_norm(n: Node, a: Vec<view Tensor>) -> Tensor fails { Error } {
     if x.dims.len() < 2 || x.dims[1] == 0 { fail problem("missing channel dimension") }
     let batch_norm = n.op == "BatchNormalization"
     let group_norm = n.op == "GroupNormalization"
-    if int_attr(n, "training_mode", 0) != 0 { fail problem("training-mode normalization is unsupported") }
     let channels = x.dims[1]
     let groups = if group_norm { int_attr(n, "num_groups", 0) } else { channels.to_i64() }
     if groups <= 0 || channels % groups.to_u64() != 0 { fail problem("invalid group count") }

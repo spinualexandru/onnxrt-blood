@@ -1,0 +1,67 @@
+namespace onnxrt
+
+priv struct Catalog {
+    options: SessionOptions = SessionOptions {}
+    versions: Map<str, i64> = Map.new()
+    functions: Vec<LocalFunction> = []
+}
+
+priv struct LocalFunction {
+    op: str = ""
+    overload: str = ""
+    versions: Map<str, i64> = Map.new()
+    body: Graph = Graph {}
+    required: Vec<str> = []
+    defaults: Vec<Attribute> = []
+}
+
+priv fn parse_function(bytes: [u8], blobs: Map<str, Vec<u8>>) -> LocalFunction fails { Error, proto.Error } {
+    let def = LocalFunction {}
+    let domain = ""
+    let r = reader(bytes)?
+    while r.next(bytes)? is .Some(f) {
+        match f.number() {
+            1 => def.op = r.string(bytes, f)?,
+            4 => def.body.inputs.push(ValueInfo { name: r.string(bytes, f)? }),
+            5 => def.body.outputs.push(ValueInfo { name: r.string(bytes, f)? }),
+            6 => def.required.push(r.string(bytes, f)?),
+            7 => def.body.nodes.push(parse_node(r.bytes_view(bytes, f)?, blobs)?),
+            9 => {
+                let (d, v) = parse_opset(r.bytes_view(bytes, f)?)?
+                def.versions.insert(d, v)
+            },
+            10 => domain = r.string(bytes, f)?,
+            11 => def.defaults.push(parse_attribute(r.bytes_view(bytes, f)?, blobs)?),
+            13 => def.overload = r.string(bytes, f)?,
+            _ => (),
+        }
+    }
+    if def.op.is_empty() || def.body.outputs.is_empty() { fail problem("invalid model-local function") }
+    if !domain.is_empty() && domain != "ai.onnx" { def.op = "$domain.${def.op}" }
+    def.body.name = def.op.clone()
+    def
+}
+
+priv fn instantiate(def: LocalFunction, call: Node) -> Graph fails { Error } {
+    if call.inputs.len() != def.body.inputs.len() || call.outputs.len() != def.body.outputs.len() {
+        fail problem("invalid call signature for ${def.op}")
+    }
+    for key in def.required {
+        if attr(call, key).is_none() { fail problem("missing function attribute '$key'") }
+    }
+    let body = def.body.clone()
+    for node in mut body.nodes {
+        for a in mut node.attrs {
+            if a.reference.is_empty() { continue }
+            let name = a.name.clone()
+            if attr(call, a.reference) is .Some(v) { a = v.to_owned() } else {
+                for v in def.defaults {
+                    if v.name == a.reference { a = v.clone(); break }
+                }
+            }
+            if !a.reference.is_empty() { fail problem("unbound attribute '${a.reference}'") }
+            a.name = move name
+        }
+    }
+    body
+}

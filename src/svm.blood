@@ -1,0 +1,147 @@
+namespace onnxrt
+
+// Estimate a consistent probability vector from pairwise classifiers
+// using the Wu, Lin and Weng coupling iteration (method 2).
+priv fn couple(pairs: Vec<f64>, k: u64) -> Vec<f64> {
+    let q = Vec.filled<f64>(k * k, 0.0)
+    let p = Vec.filled(k, 1.0 / k.to_f64())
+    let qp = Vec.filled<f64>(k, 0.0)
+    for i in 0..k {
+        for j in 0..k {
+            if i == j { continue }
+            let v = pairs[j * k + i]
+            q[i * k + i] += v * v
+            q[i * k + j] = -v * pairs[i * k + j]
+        }
+    }
+    for _ in 0..std.num.max(k, 100) {
+        let v: f64 = 0.0
+        for i in 0..k {
+            qp[i] = 0.0
+            for j in 0..k { qp[i] += q[i * k + j] * p[j] }
+            v += p[i] * qp[i]
+        }
+        let err: f64 = 0.0
+        for z in qp { err = err.max((v - z).abs()) }
+        if err < 0.005 / k.to_f64() { break }
+        for i in 0..k {
+            let diag = q[i * k + i]
+            let d = (v - qp[i]) / diag
+            let scale = 1.0 / (1.0 + d)
+            v = (v + d * (2.0 * qp[i] + d * diag)) * scale * scale
+            p[i] += d
+            for j in 0..k {
+                qp[j] = (qp[j] + d * q[i * k + j]) * scale
+                p[j] *= scale
+            }
+        }
+    }
+    p
+}
+
+priv fn svm(n: Node, x: Tensor) -> Vec<Tensor> fails { Error } {
+    let (rows, cols) = feature_size(x)?
+    let classifier = n.op.ends_with("Classifier")
+    let classes = if classifier { ml_options(n, "classlabels")? } else { Tensor {} }
+    let k = if classifier { classes.len() } else { 1 }
+    if cols == 0 || (classifier && k < 2) { fail problem("invalid SVM dimensions") }
+    let kind = text_attr(n, "kernel_type", "LINEAR")
+    let params = ml_values(n, "kernel_params")
+    let coefs = ml_values(n, "coefficients")
+    let support = ml_values(n, "support_vectors")
+    let offsets = ints_attr(n, "vectors_per_class")
+    let rho = ml_values(n, "rho")
+    let pa = ml_values(n, "prob_a")
+    let pb = ml_values(n, "prob_b")
+    let prob = !pa.is_empty()
+    let post = text_attr(n, "post_transform", "NONE")
+    let one = int_attr(n, "one_class", 0) != 0
+    if rho.is_empty() || (kind != "LINEAR" && params.len() < 3) { fail problem("missing SVM parameters") }
+    let starts: Vec<u64> = [0]
+    for v in offsets {
+        if v < 0 || v > MAX_ELEMENTS.to_i64() { fail problem("invalid support vector count") }
+        starts.push(starts[starts.len() - 1] + v.to_u64())
+    }
+    let num = if classifier { starts[starts.len() - 1].to_i64() } else { int_attr(n, "n_supports", 0) }
+    if num < 0 || num > MAX_ELEMENTS.to_i64() { fail problem("invalid support vector count") }
+    let count_sv = num.to_u64()
+    let pairs = k * (k - 1) / 2
+    if count_sv == 0 {
+        if coefs.len() != k * cols { fail problem("invalid linear SVM coefficients") }
+    } else if support.len() != count_sv * cols || (classifier && (offsets.len() != k || rho.len() != pairs ||
+        coefs.len() != (k - 1) * count_sv)) || (!classifier && coefs.len() != count_sv) {
+        fail problem("invalid support vectors or coefficients")
+    }
+    if prob && (!classifier || pa.len() != pairs || pb.len() != pairs || count_sv == 0) {
+        fail problem("invalid probability calibration parameters")
+    }
+    let width = if classifier && k > 2 && count_sv != 0 && !prob { pairs } else { k }
+    let scores = zeros(.Float, [rows, width])?
+    let votes = zeros(.Float, [rows, k])?
+    let kernels = Vec.filled<f64>(count_sv, 0.0)
+    let chances = zeros(.Double, if prob { [k, k] } else { [0] })?
+    for row in 0..rows {
+        if count_sv == 0 {
+            for c in 0..k {
+                let v = rho[0]
+                for j in 0..cols { v += coefs[c * cols + j] * as_float(x, row * cols + j) }
+                scores.f[row * k + c] = v
+            }
+            continue
+        }
+        for i in 0..count_sv {
+            let v: f64 = 0.0
+            for j in 0..cols {
+                let l = as_float(x, row * cols + j)
+                let r = support[i * cols + j]
+                v += if kind == "RBF" { (l - r) * (l - r) } else { l * r }
+            }
+            kernels[i] = match kind {
+                "LINEAR" => v,
+                "RBF" => (-params[0] * v).exp(),
+                "POLY" => (params[0] * v + params[1]).pow(params[2]),
+                "SIGMOID" => (params[0] * v + params[1]).tanh(),
+                _ => fail problem("invalid SVM kernel"),
+            }
+        }
+        if !classifier {
+            let v = rho[0]
+            for j in 0..count_sv { v += kernels[j] * coefs[j] }
+            scores.f[row] = v
+            continue
+        }
+        let edge: u64 = 0
+        for i in 0..k {
+            for j in i + 1..k {
+                let v = rho[edge]
+                for z in starts[i]..starts[i + 1] { v += kernels[z] * coefs[(j - 1) * count_sv + z] }
+                for z in starts[j]..starts[j + 1] { v += kernels[z] * coefs[i * count_sv + z] }
+                let winner = if v > 0.0 { i } else { j }
+                votes.f[row * k + winner] += 1.0
+                if prob {
+                    let p = sigmoid(-v * pa[edge] - pb[edge]).max(1e-7).min(1.0 - 1e-7)
+                    chances.f[i * k + j] = p
+                    chances.f[j * k + i] = 1.0 - p
+                } else if k == 2 {
+                    scores.f[row * 2] = -v
+                    scores.f[row * 2 + 1] = v
+                } else { scores.f[row * width + edge] = v }
+                edge += 1
+            }
+        }
+        if prob {
+            let probs = couple(chances.f, k)
+            for i in 0..k { scores.f[row * k + i] = probs[i] }
+        }
+    }
+    if !classifier && one {
+        for v in mut scores.f { v = if v > 0.0 { 1.0 } else { -1.0 } }
+    }
+    if classifier {
+        let labels = if count_sv == 0 { predicted(scores, classes)? } else { predicted(votes, classes)? }
+        score_transform(mut scores, post)?
+        return [move labels, move scores]
+    }
+    score_transform(mut scores, post)?
+    [move scores]
+}

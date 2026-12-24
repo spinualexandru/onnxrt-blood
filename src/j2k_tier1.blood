@@ -1,0 +1,166 @@
+/// JPEG 2000 Part 1, Annex C (MQ arithmetic decoder) and Annex D
+/// (coefficient bit modelling). Each code block owns independent contexts.
+namespace onnxrt
+
+// Probability estimates and state transitions from Table C.2.
+priv const J2_QE: [u64; 47] = [
+    0x5601, 0x3401, 0x1801, 0x0ac1, 0x0521, 0x0221, 0x5601, 0x5401, 0x4801, 0x3801,
+    0x3001, 0x2401, 0x1c01, 0x1601, 0x5601, 0x5401, 0x5101, 0x4801, 0x3801, 0x3401,
+    0x3001, 0x2801, 0x2401, 0x2201, 0x1c01, 0x1801, 0x1601, 0x1401, 0x1201, 0x1101,
+    0x0ac1, 0x09c1, 0x08a1, 0x0521, 0x0441, 0x02a1, 0x0221, 0x0141, 0x0111, 0x0085,
+    0x0049, 0x0025, 0x0015, 0x0009, 0x0005, 0x0001, 0x5601,
+]
+priv const J2_MPS: [u64; 47] = [
+    1, 2, 3, 4, 5, 38, 7, 8, 9, 10, 11, 12, 13, 29, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+    24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 45, 46,
+]
+priv const J2_LPS: [u64; 47] = [
+    1, 6, 9, 12, 29, 33, 6, 14, 14, 14, 17, 18, 20, 21, 14, 14, 15, 16, 17, 18, 19, 19, 20,
+    21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 46,
+]
+
+priv struct Mq {
+    range: u64 = 32768
+    code: u64 = 0
+    left: u64 = 0
+    pos: u64 = 0
+    state: Vec<u64> = Vec.filled<u64>(19, 0)
+    mps: Vec<bool> = Vec.filled(19, false)
+}
+
+priv fn mq_byte(d: [u8], mut q: Mq) {
+    let full = q.pos >= d.len() || d[q.pos] == 255
+    let next = if q.pos + 1 < d.len() { d[q.pos + 1].to_u64() } else { 255 }
+    q.left = 8
+    if full && next > 143 { q.code += 0xff00; return }
+    q.pos += 1
+    if full { q.left = 7 }
+    q.code += next << (16 - q.left)
+}
+
+priv fn mq(d: [u8], mut q: Mq, ctx: u64) -> bool {
+    let state = q.state[ctx]
+    let prob = J2_QE[state]
+    let common = q.mps[ctx]
+    q.range -= prob
+    let lower = (q.code >> 16) < prob
+    let rare = lower != (q.range < prob)
+    if lower { q.range = prob } else {
+        q.code -= prob << 16
+        if q.range >= 32768 { return common }
+    }
+    if rare && (state == 0 || state == 6 || state == 14) { q.mps[ctx] = !common }
+    q.state[ctx] = if rare { J2_LPS[state] } else { J2_MPS[state] }
+    while q.range < 32768 {
+        if q.left == 0 { mq_byte(d, mut q) }
+        q.left -= 1
+        q.code = (q.code << 1) & 0xffffffff
+        q.range <<= 1
+    }
+    common != rare
+}
+
+// A one-sample border lets the stripe scan look at all eight neighbours
+// without making coefficients in adjacent code blocks significant.
+priv fn j2_ctx(v: [i64], p: u64, pitch: u64, band: u64) -> u64 {
+    let a = bit(v[p - 1] != 0) + bit(v[p + 1] != 0)
+    let b = bit(v[p - pitch] != 0) + bit(v[p + pitch] != 0)
+    let d = bit(v[p - pitch - 1] != 0) + bit(v[p - pitch + 1] != 0) +
+            bit(v[p + pitch - 1] != 0) + bit(v[p + pitch + 1] != 0)
+    let h = if band == 1 { b } else { a }
+    let z = if band == 1 { a } else { b }
+    if band == 3 {
+        if d >= 3 { return 8 }
+        if d == 2 { return if h + z == 0 { 6 } else { 7 } }
+        return (3 * d + std.num.min(h + z, 2)).to_u64()
+    }
+    if h == 2 { return 8 }
+    if h == 1 { return if z != 0 { 7 } else if d != 0 { 6 } else { 5 } }
+    if z != 0 { return (2 + z).to_u64() }
+    std.num.min(d, 2).to_u64()
+}
+
+priv fn polarity(x: i64) -> i64 { if x == 0 { 0 } else if x < 0 { -1 } else { 1 } }
+
+priv fn j2_sign(d: [u8], mut q: Mq, v: [i64], p: u64, pitch: u64) -> i64 {
+    let h = polarity(polarity(v[p - 1]) + polarity(v[p + 1]))
+    let z = polarity(polarity(v[p - pitch]) + polarity(v[p + pitch]))
+    let guess = h < 0 || (h == 0 && z < 0)
+    let ctx = if h == 0 { if z == 0 { 9 } else { 10 } } else { (12 + h * z).to_u64() }
+    if mq(d, mut q, ctx) != guess { -1 } else { 1 }
+}
+
+@derive(Copy)
+priv struct J2Block {
+    band: u64
+    w: u64
+    h: u64
+    start: u64
+    passes: u64
+    planes: u64
+    len: u64
+}
+
+priv fn j2_coefficients(d: [u8], b: J2Block, stride: u64, mut dst: Vec<i64>) fails { Error } {
+    if d.is_empty() || b.planes == 0 || b.planes > 20 || b.passes != 3 * b.planes - 2 {
+        fail problem("expected a complete reversible JPEG 2000 code block")
+    }
+    let q = Mq { code: d[0].to_u64() << 16 }
+    q.state[0] = 4
+    q.state[17] = 3
+    q.state[18] = 46
+    mq_byte(d, mut q)
+    q.code <<= 7
+    q.left -= 7
+    let pitch = b.w + 2
+    let v = Vec.filled<i64>((b.h + 2) * pitch, 0)
+    let seen = Vec.filled(v.len(), false)
+    let refined = Vec.filled(v.len(), false)
+    for pass in 0..b.passes {
+        let phase = (pass + 2) % 3
+        let weight: i64 = 1 << (b.planes - 1 - (pass + 2) / 3).to_i64()
+        for group in 0..(b.h + 3) / 4 {
+            let height = std.num.min(b.h - 4 * group, 4)
+            for x in 0..b.w {
+                let top = (group * 4 + 1) * pitch + x + 1
+                let run = phase == 2 && height == 4
+                if run {
+                    for r in 0..4 {
+                        let p = top + r * pitch
+                        if seen[p] || v[p] != 0 || j2_ctx(v, p, pitch, b.band) != 0 { run = false; break }
+                    }
+                }
+                let first: u64 = 0
+                if run {
+                    if !mq(d, mut q, 17) { continue }
+                    if mq(d, mut q, 18) { first += 2 }
+                    if mq(d, mut q, 18) { first += 1 }
+                }
+                for r in first..height {
+                    let p = top + r * pitch
+                    if phase == 1 {
+                        if v[p] == 0 || seen[p] { continue }
+                        let ctx: u64 = if refined[p] { 16 } else if j2_ctx(v, p, pitch, b.band) == 0 { 14 } else { 15 }
+                        if mq(d, mut q, ctx) { v[p] += if v[p] < 0 { -weight } else { weight } }
+                        refined[p] = true
+                        continue
+                    }
+                    if phase == 2 && seen[p] { seen[p] = false; continue }
+                    if v[p] != 0 { continue }
+                    let ctx = j2_ctx(v, p, pitch, b.band)
+                    if phase == 0 {
+                        if ctx == 0 { continue }
+                        seen[p] = true
+                    }
+                    if (run && r == first) || mq(d, mut q, ctx) {
+                        let sign = j2_sign(d, mut q, v, p, pitch)
+                        v[p] = weight * sign
+                    }
+                }
+            }
+        }
+    }
+    for y in 0..b.h {
+        for x in 0..b.w { dst[b.start + y * stride + x] = v[(y + 1) * pitch + x + 1] }
+    }
+}

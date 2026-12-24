@@ -1,0 +1,181 @@
+namespace onnxrt
+
+priv fn packed_heads(x: Tensor, number: i64) -> Tensor fails { Error } {
+    if x.dims.len() == 3 { return x.clone() }
+    if x.dims.len() != 4 || x.dims[1].to_i64() != number { fail problem("invalid head layout") }
+    let y = transpose(Node { attrs: [Attribute { name: "perm", ints: [0, 2, 1, 3] }] }, x)?
+    y.dims = [x.dims[0], x.dims[2], x.dims[1] * x.dims[3]]
+    y
+}
+
+priv fn packed_component(x: Tensor, number: i64, size: u64, index: u64) -> Tensor fails { Error } {
+    let d = x.dims
+    if d.len() != 5 || d[2].to_i64() != number || d[3] != size { fail problem("invalid packed projection shape") }
+    let y = scan_slice(x, 3, index)?
+    y.dims = [d[0], d[1], d[2] * d[4]]
+    y
+}
+
+priv fn projection(n: Node, a: Vec<view Tensor>, number: i64) -> Vec<Tensor> fails { Error } {
+    if n.op == "com.microsoft.MultiHeadAttention" {
+        require_float(a[0])?
+        let parts: Vec<Tensor> = []
+        if a[0].dims.len() == 5 {
+            for j in 0..3 { parts.push(packed_component(a[0], number, 3, j)?) }
+        } else {
+            if !present(n, 1) { fail problem("missing attention keys") }
+            parts.push(packed_heads(a[0], number)?)
+            if a[1].dims.len() == 5 {
+                for j in 0..2 { parts.push(packed_component(a[1], number, 2, j)?) }
+            } else {
+                if !present(n, 2) { fail problem("missing attention values") }
+                parts.push(packed_heads(a[1], number)?)
+                parts.push(packed_heads(a[2], number)?)
+            }
+        }
+        if present(n, 3) {
+            same_type(a[0], a[3])?
+            let start: u64 = 0
+            for part in mut parts {
+                same_type(a[0], part)?
+                let width = part.dims[2]
+                if start + width > a[3].len() { fail problem("invalid projection bias") }
+                for j in 0..part.len() { part.f[j] += a[3].f[start + j % width] }
+                start += width
+            }
+            if start != a[3].len() { fail problem("extra projection bias") }
+        }
+        return parts
+    }
+    if a[0].dims.len() != 3 || a[1].dims.len() != 2 || a[0].dims[2] != a[1].dims[0] {
+        fail problem("expected [batch,time,hidden] and a projection matrix")
+    }
+    let cols = a[1].dims[1]
+    let widths = ints_attr(n, "qkv_hidden_sizes")
+    if widths.is_empty() { widths = Vec.filled(3, (cols / 3).to_i64()) }
+    if widths.len() != 3 || widths[0] != widths[1] || count_projection(widths)? != cols {
+        fail problem("invalid projected widths")
+    }
+    let quant = n.op == "com.microsoft.QAttention"
+    let dtype = if quant { a[2].dtype } else { a[0].dtype }
+    if !dtype.is_float() { fail problem("projection output must be floating point") }
+    if present(n, 2) && (a[2].dtype != dtype || a[2].len() != cols) { fail problem("invalid projection bias") }
+    let x = if quant { centered(a[0], a[6], false, false)? } else { a[0].to_owned() }
+    let w = if quant { centered(a[1], a[7], false, true)? } else { a[1].to_owned() }
+    same_type(x, w)?
+    let input_scale = if quant { scalar_scale(a[3])? } else { 1.0 }
+    if quant {
+        check_scale(a[4])?
+        if a[4].len() != 1 && a[4].len() != cols { fail problem("wrong QAttention scale count") }
+    }
+    let y = zeros(dtype, [x.dims[0], x.dims[1], cols])?
+    let inner = x.dims[2]
+    for j in 0..y.len() {
+        let c = j % cols
+        let v: f64 = 0.0
+        for k in 0..inner { v += x.f[j / cols * inner + k] * w.f[k * cols + c] }
+        if quant { v *= input_scale * a[4].f[c % a[4].len()] }
+        if present(n, 2) { v += a[2].f[c] }
+        y.f[j] = v
+    }
+    split_parts(y, 2, widths)?
+}
+
+priv fn count_projection(widths: [i64]) -> u64 fails { Error } {
+    let total: u64 = 0
+    for v in widths {
+        if v < 1 || v > MAX_ELEMENTS.to_i64() { fail problem("invalid projection width") }
+        total += v.to_u64()
+    }
+    total
+}
+
+priv fn padding_mask(n: Node, x: Tensor, q: Heads, total: u64) -> Tensor fails { Error } {
+    if x.dtype is .Undefined { return Tensor {} }
+    require_indices(x)?
+    let shape: Vec<u64> = [q.batch, 1, 1, total]
+    let rank = x.dims.len()
+    if rank == 1 {
+        if x.len() != q.batch && x.len() != 2 * q.batch { fail problem("invalid attention mask lengths") }
+    } else if rank == 2 && x.dims == [q.batch, total] {
+        shape[2] = 1
+    } else if rank == 3 && x.dims == [q.batch, q.length, total] {
+        shape[2] = q.length
+    } else if rank == 4 && x.dims[0] == q.batch && x.dims[1] == 1 && x.dims[2] >= total && x.dims[3] >= total && total >= q.length {
+        shape[2] = q.length
+    } else { fail problem("unsupported attention mask shape") }
+    let y = zeros(.Double, move shape)?
+    let cutoff = float_attr(n, "mask_filter_value", -10000.0)
+    for j in 0..y.len() {
+        let b = j / total / y.dims[2]
+        let t = j % total
+        let masked = if rank == 1 {
+            t.to_i64() >= x.i[b] || (x.len() > q.batch && t.to_i64() < x.i[q.batch + b])
+        } else if rank == 4 {
+            let at = total - q.length + j / total % q.length
+            x.i[(b * x.dims[2] + at) * x.dims[3] + t] == 0
+        } else { x.i[j] == 0 }
+        if masked { y.f[j] = cutoff }
+    }
+    y
+}
+
+priv fn ms_attention(n: Node, a: Vec<view Tensor>) -> Vec<Tensor> fails { Error } {
+    let multi = n.op == "com.microsoft.MultiHeadAttention"
+    let quant = n.op == "com.microsoft.QAttention"
+    let number = int_attr(n, "num_heads", 0)
+    if number < 1 || int_attr(n, "do_rotary", 0) != 0 || int_attr(n, "past_present_share_buffer", 0) != 0 ||
+        (multi && (present(n, 8) || present(n, 9))) || (!multi && !quant && present(n, 6)) {
+        fail problem("unsupported attention cache or rotary configuration")
+    }
+    let parts = projection(n, a, number)?
+    let q = heads(parts[0], number)?
+    let k = heads(parts[1], number)?
+    let pk = Tensor {}
+    let pv = Tensor {}
+    let cache: u64 = if quant { 8 } else { 4 }
+    if multi {
+        pk = a[6].to_owned()
+        pv = a[7].to_owned()
+    } else if present(n, cache) {
+        let past = a[cache]
+        if past.dims.len() != 5 || past.dims[0] != 2 { fail problem("invalid combined attention cache") }
+        pk = scan_slice(past, 0, 0)?
+        pv = scan_slice(past, 0, 1)?
+    }
+    let total = cache_length(parts[1], k, pk)? + k.length
+    let mask_index: u64 = if multi { 4 } else if quant { 5 } else { 3 }
+    let mask = padding_mask(n, a[mask_index], q, total)?
+    if !quant && present(n, 5) {
+        require_float(a[5])?
+        let bias = cast_tensor(a[5], .Double)?
+        if mask.dtype is .Undefined { mask = move bias } else { mask = binary(Node { op: "Add" }, mask, bias)? }
+    }
+    let step = Node { op: "Attention", version: 23, targets: n.targets.clone(), sources: [
+        1, 2, 3, if mask.dtype is .Undefined { 0 } else { 4 },
+        if pk.dtype is .Undefined { 0 } else { 5 }, if pv.dtype is .Undefined { 0 } else { 6 },
+    ], attrs: [
+        Attribute { name: "q_num_heads", int_value: number },
+        Attribute { name: "kv_num_heads", int_value: number },
+        Attribute { name: "is_causal", int_value: int_attr(n, "unidirectional", 0) },
+    ] }
+    if attr(n, "scale") is .Some(scale) && scale.float_value != 0.0 { step.attrs.push(scale.to_owned()) }
+    let values = {
+        let args: Vec<view Tensor> = []
+        for j in 0..3 { let item: view Tensor = parts[j]; args.push(move item) }
+        let m: view Tensor = mask
+        let key: view Tensor = pk
+        let value: view Tensor = pv
+        args.push(move m)
+        args.push(move key)
+        args.push(move value)
+        attention(step, args)?
+    }
+    if multi { return values }
+    let output = values.replace(0, Tensor {}) ?? Tensor {}
+    if n.targets.len() < 2 { return [move output] }
+    let present_cache = Tensor {}
+    append_slice(mut present_cache, values.replace(1, Tensor {}) ?? Tensor {})?
+    append_slice(mut present_cache, values.replace(2, Tensor {}) ?? Tensor {})?
+    [move output, move present_cache]
+}

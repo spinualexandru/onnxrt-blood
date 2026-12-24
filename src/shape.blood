@@ -173,6 +173,11 @@ priv fn split_tensor(n: Node, a: Vec<view Tensor>) -> Vec<Tensor> fails { Error 
         }
     }
     if lengths.len() != num { fail problem("expected $num split sizes") }
+    split_parts(x, axis, lengths)?
+}
+
+priv fn split_parts(x: Tensor, axis: u64, lengths: [i64]) -> Vec<Tensor> fails { Error } {
+    let width = x.dims[axis]
     let outer = product(x.dims.view_of()[0..axis])
     let inner = product(x.dims.view_of()[axis + 1..x.dims.len()])
     let out: Vec<Tensor> = []

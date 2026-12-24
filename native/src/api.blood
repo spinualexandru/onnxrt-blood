@@ -1,0 +1,69 @@
+/// One C session owns one worker. The compiled plan and all Blood objects
+/// stay on that worker. Only fixed-width buffers cross the C boundary.
+namespace bridge
+
+extern service Client {
+    fn signature(ctx: u64, output: bool, name: [u8], dtype: i64, dims: [i64], defaulted: bool) -> bool = "obb_signature"
+    fn next(ctx: u64) -> bool = "obb_next"
+    fn shape(ctx: u64, index: u64, mut dims: [u64], mut size: [u64]) -> i64 = "obb_shape"
+    fn copy(ctx: u64, index: u64, mut bytes: [u8]) -> bool = "obb_copy"
+    fn requested(ctx: u64, index: u64) -> bool = "obb_requested"
+    fn output(ctx: u64, index: u64, dtype: i64, dims: [u64], data: [u8]) -> bool = "obb_output"
+    fn error(ctx: u64, message: [u8]) = "obb_error"
+}
+
+priv fn report(ctx: u64, info: onnxrt.ValueInfo, output: bool) -> bool needs { Client } {
+    if !(info.kind is .Dense) || info.dtype is .String || info.sparse { return false }
+    Client.signature(ctx, output, std.bytes.of_str(info.name), info.dtype.code(), info.dims, info.has_default)
+}
+
+priv fn predict(ctx: u64, session: onnxrt.InferenceSession) needs { Client, std.tasks.Tasks } fails { onnxrt.Error } {
+    let inputs = session.inputs()
+    let outputs = session.outputs()
+    let feeds: Map<str, onnxrt.Tensor> = Map.new()
+    for j in 0..inputs.len() {
+        let dims = Vec.filled<u64>(64, 0)
+        let size = Vec.filled<u64>(1, 0)
+        let rank = {
+            let shape = dims.items.slice_mut(0, 64)
+            let count = size.items.slice_mut(0, 1)
+            Client.shape(ctx, j, mut shape, mut count)
+        }
+        if rank == -1 { continue }
+        if rank < 0 || rank > 64 || size[0] > 1073741824 { fail onnxrt.Error { message: "invalid input dimensions" } }
+        let bytes = Vec.filled<u8>(size[0], 0)
+        let buf = bytes.items.slice_mut(0, size[0])
+        if !Client.copy(ctx, j, mut buf) { fail onnxrt.Error { message: "invalid input buffer" } }
+        let x = onnxrt.Tensor.from_raw_data(inputs[j].dtype, dims.slice(0, rank.to_u64()), bytes)?
+        feeds.insert(inputs[j].name.clone(), move x)
+    }
+    let names = [outputs[j].name.clone() for j in 0..outputs.len() if Client.requested(ctx, j)]
+    let result = provide { onnxrt.Cpu } { session.run_with_provider(move feeds, names, 0)? }
+    for j in 0..outputs.len() {
+        if result.get_view(outputs[j].name) is .Some(y) {
+            if !Client.output(ctx, j, y.dtype().code(), y.shape(), y.raw_data()?) {
+                fail onnxrt.Error { message: "unable to write output '${outputs[j].name}'" }
+            }
+        }
+    }
+}
+
+@export("obb_serve")
+pub fn serve(ctx: u64, model: [u8], block: u64, optimize: bool, threads: u64) -> i32 {
+    provide { Client, std.tasks.PoolTasks } { worker(ctx, model, block, optimize, threads) }
+}
+
+priv fn worker(ctx: u64, model: [u8], block: u64, optimize: bool, threads: u64) -> i32 needs { Client, std.tasks.Tasks } {
+    let config = onnxrt.SessionOptions { nchwc_block: block, optimize, threads }
+    let session = onnxrt.InferenceSession.load(model, Map.new(), config) catch {
+        onnxrt.Error { message } => { Client.error(ctx, std.bytes.of_str(message)); return -1 },
+    }
+    for info in session.inputs() { if !report(ctx, info, false) { return -1 } }
+    for info in session.outputs() { if !report(ctx, info, true) { return -1 } }
+    while Client.next(ctx) {
+        predict(ctx, session) catch {
+            onnxrt.Error { message } => Client.error(ctx, std.bytes.of_str(message)),
+        }
+    }
+    1
+}

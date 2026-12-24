@@ -9,3 +9,4 @@
 .venv/
 build/
 __pycache__/
+/vulkan/kernel.generated.h

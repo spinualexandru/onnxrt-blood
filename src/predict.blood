@@ -1,0 +1,171 @@
+namespace onnxrt
+
+priv fn score_transform(mut y: Tensor, mode: str) fails { Error } {
+    if mode == "NONE" { return }
+    if mode == "LOGISTIC" { for v in mut y.f { v = sigmoid(v) }; return }
+    if mode == "PROBIT" {
+        for v in mut y.f {
+            if v < 0.0 || v > 1.0 { fail problem("PROBIT expects probabilities") }
+            if v == 0.0 { v = std.f64.NEG_INFINITY; continue }
+            if v == 1.0 { v = std.f64.INFINITY; continue }
+            let l: f64 = -40.0
+            let r: f64 = 40.0
+            for _ in 0..65 {
+                let t = (l + r) / 2.0
+                if 0.5 * (-t / 1.4142135623730951).erfc() < v { l = t } else { r = t }
+            }
+            v = (l + r) / 2.0
+        }
+        return
+    }
+    if mode != "SOFTMAX" && mode != "SOFTMAX_ZERO" { fail problem("unsupported post-transform '$mode'") }
+    for r in 0..y.dims[0] {
+        let start = r * y.dims[1]
+        let end = start + y.dims[1]
+        let peak = std.f64.NEG_INFINITY
+        for j in start..end { peak = peak.max(y.f[j]) }
+        let total: f64 = 0.0
+        for j in start..end {
+            y.f[j] = if mode == "SOFTMAX_ZERO" && y.f[j].abs() < 1e-7 { 0.0 } else { (y.f[j] - peak).exp() }
+            total += y.f[j]
+        }
+        if total > 0.0 { for j in start..end { y.f[j] /= total } }
+    }
+}
+
+priv fn predicted(scores: Tensor, classes: Tensor) -> Tensor fails { Error } {
+    let count_classes = classes.len()
+    if count_classes == 0 || count_classes != scores.dims[1] { fail problem("invalid labels") }
+    let y = zeros(classes.dtype, [scores.dims[0]])?
+    for row in 0..scores.dims[0] {
+        let first = row * count_classes
+        let winner: u64 = 0
+        for k in 1..count_classes {
+            if scores.f[first + k] > scores.f[first + winner] { winner = k }
+        }
+        copy_at(mut y, row, classes, winner)
+    }
+    y
+}
+
+priv fn linear_model(n: Node, x: Tensor) -> Vec<Tensor> fails { Error } {
+    let (rows, cols) = feature_size(x)?
+    let classifier = n.op.ends_with("Classifier")
+    let classes = if classifier { ml_options(n, "classlabels")? } else { Tensor {} }
+    let targets = if classifier { classes.len().to_i64() } else { int_attr(n, "targets", 1) }
+    if targets < 1 || targets > MAX_ELEMENTS.to_i64() { fail problem("invalid number of prediction targets") }
+    let width = targets.to_u64()
+    let weights = ml_values(n, "coefficients")
+    let bias = ml_values(n, "intercepts")
+    let binary_class = classifier && width == 2 && weights.len() == cols
+    let size = if binary_class { 1 } else { width }
+    if size * cols != weights.len() || (!bias.is_empty() && bias.len() != size) { fail problem("invalid coefficients") }
+    let y = zeros(.Float, [rows, width])?
+    for b in 0..rows {
+        for c in 0..size {
+            let sum = if bias.is_empty() { 0.0 } else { bias[c] }
+            for j in 0..cols { sum += as_float(x, b * cols + j) * weights[c * cols + j] }
+            if binary_class { y.f[b * 2] = -sum; y.f[b * 2 + 1] = sum }
+            else { y.f[b * width + c] = sum }
+        }
+    }
+    score_transform(mut y, text_attr(n, "post_transform", "NONE"))?
+    if classifier { return [predicted(y, classes)?, move y] }
+    [move y]
+}
+
+priv fn branch_test(v: f64, split: f64, mode: i64, missing: bool) -> bool fails { Error } {
+    if v.is_nan() { return missing }
+    match mode {
+        0 => v <= split, 1 => v < split, 2 => v >= split, 3 => v > split,
+        4 => v == split, 5 => v != split, _ => fail problem("invalid tree comparison mode"),
+    }
+}
+
+priv fn aggregate(mut y: Tensor, pos: u64, v: f64, mode: str) fails { Error } {
+    y.f[pos] = match mode {
+        "MIN" => y.f[pos].min(v), "MAX" => y.f[pos].max(v),
+        "AVERAGE" | "SUM" => y.f[pos] + v,
+        _ => fail problem("invalid tree aggregation"),
+    }
+}
+
+priv fn tree_output(dtype: DType, rows: u64, targets: i64, mode: str) -> Tensor fails { Error } {
+    if targets < 1 { fail problem("invalid number of tree outputs") }
+    let y = zeros(dtype, [rows, targets.to_u64()])?
+    if mode == "MIN" || mode == "MAX" {
+        for v in mut y.f { v = if mode == "MIN" { std.f64.INFINITY } else { std.f64.NEG_INFINITY } }
+    }
+    y
+}
+
+priv fn tree_ensemble(n: Node, x: Tensor) -> Tensor fails { Error } {
+    let (rows, cols) = feature_size(x)?
+    require_float(x)?
+    let mode = match int_attr(n, "aggregate_function", 1) {
+        0 => "AVERAGE", 1 => "SUM", 2 => "MIN", 3 => "MAX", _ => fail problem("unknown aggregation"),
+    }
+    let post = match int_attr(n, "post_transform", 0) {
+        0 => "NONE", 1 => "SOFTMAX", 2 => "LOGISTIC", 3 => "SOFTMAX_ZERO", 4 => "PROBIT",
+        _ => fail problem("unknown post transform"),
+    }
+    let y = tree_output(x.dtype, rows, int_attr(n, "n_targets", 1), mode)?
+    let roots = ints_attr(n, "tree_roots")
+    let modes = ml_list(n, "nodes_modes")?
+    let splits = ml_values(n, "nodes_splits")
+    let features = ints_attr(n, "nodes_featureids")
+    let yes = ints_attr(n, "nodes_truenodeids")
+    let no = ints_attr(n, "nodes_falsenodeids")
+    let yl = ints_attr(n, "nodes_trueleafs")
+    let nl = ints_attr(n, "nodes_falseleafs")
+    let missing = ints_attr(n, "nodes_missing_value_tracks_true")
+    let weights = ml_values(n, "leaf_weights")
+    let targets = ints_attr(n, "leaf_targetids")
+    let members = ml_values(n, "membership_values")
+    let size = splits.len()
+    if roots.is_empty() || size != modes.i.len() || size != features.len() || size != yes.len() ||
+        size != no.len() || size != yl.len() || size != nl.len() || targets.len() != weights.len() ||
+        (!missing.is_empty() && missing.len() != size) { fail problem("inconsistent decision tree arrays") }
+    let ranges = Vec.filled<u64>(size, 0)
+    let off: u64 = 0
+    for j in 0..size {
+        if modes.i[j] != 6 { continue }
+        ranges[j] = off
+        while off < members.len() && !members[off].is_nan() { off += 1 }
+        if off == members.len() { fail problem("unterminated membership set") }
+        off += 1
+    }
+    for row in 0..rows {
+        for root in roots {
+            let id = root
+            let visits: u64 = 0
+            loop {
+                if id < 0 || id.to_u64() >= size || visits >= size { fail problem("invalid or cyclic tree") }
+                visits += 1
+                let j = id.to_u64()
+                if features[j] < 0 || features[j].to_u64() >= cols { fail problem("invalid feature index") }
+                let v = x.f[row * cols + features[j].to_u64()]
+                let take = !missing.is_empty() && missing[j] != 0
+                if modes.i[j] == 6 {
+                    if !v.is_nan() {
+                        take = false
+                        let k = ranges[j]
+                        while !members[k].is_nan() {
+                            if members[k] == v { take = true; break }
+                            k += 1
+                        }
+                    }
+                } else { take = branch_test(v, splits[j], modes.i[j], take)? }
+                id = if take { yes[j] } else { no[j] }
+                if (if take { yl[j] } else { nl[j] }) != 0 { break }
+            }
+            if id < 0 || id.to_u64() >= weights.len() { fail problem("invalid leaf") }
+            let k = id.to_u64()
+            if targets[k] < 0 || targets[k].to_u64() >= y.dims[1] { fail problem("invalid leaf target") }
+            aggregate(mut y, row * y.dims[1] + targets[k].to_u64(), weights[k], mode)?
+        }
+    }
+    if mode == "AVERAGE" { for v in mut y.f { v /= roots.len().to_f64() } }
+    score_transform(mut y, post)?
+    y
+}

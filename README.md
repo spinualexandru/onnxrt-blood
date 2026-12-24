@@ -1,6 +1,6 @@
 # onnxrt-blood
 
-Run ONNX models locally on your CPU from the command line or a [Blood](https://github.com/anomalyco/blood) application. The runtime is written in Blood and needs no Python installation or Microsoft ONNX Runtime library for inference.
+Run `.onnx` and `.ort` models locally from the command line or a [Blood](https://github.com/anomalyco/blood) application. CPU inference runs entirely in Blood. You can also [train a model](#train-a-model), [use the C API or try Vulkan](docs/NATIVE.md). The executable runs without Python or the Microsoft ONNX Runtime library.
 
 ## Run your first prediction
 
@@ -25,7 +25,7 @@ Remove `--fetch classes` to see the probabilities alongside the predictions.
 
 ## Run your own model
 
-**1. Find the input and output names.** Replace the example path with your `.onnx` file.
+**1. Find the input and output names.** Replace the example path with your `.onnx` or `.ort` file.
 
 ```sh
 ./build/onnxrt inspect examples/classifier.onnx
@@ -38,13 +38,15 @@ output  probabilities  float32 [batch, 2]
 output  classes  int64 [batch]
 ```
 
+Add `--json` to `inspect` to read model metadata, the input and output signatures and the list of planned operations from a script.
+
 **2. Prepare one file per input.** Here, `[batch, 3]` means each row has three numbers and you choose how many rows to send. The included [features.json](examples/features.json) contains two rows, stored as one flat array in row order.
 
 ```json
 {"shape":[2,3],"data":[1,0,1,0,2,-1]}
 ```
 
-Use the shape and preprocessing your model expects. The model determines the element type. Use `true` and `false` for booleans and `[]` for a scalar shape. You can also supply a binary ONNX TensorProto file such as [features.pb](examples/features.pb).
+Use the shape and preprocessing your model expects. The model determines the element type. Use `[]` for a scalar shape, `true` and `false` for booleans, quoted strings for text and `[real, imaginary]` pairs for complex elements. For binary inputs, supply a TensorProto such as [features.pb](examples/features.pb) or the matching ONNX protobuf for a sequence, map, optional or sparse tensor.
 
 **3. Run inference.** Supply inputs as `name=file` pairs. The CLI writes JSON to standard output by default.
 
@@ -58,9 +60,33 @@ Use the shape and preprocessing your model expects. The model determines the ele
 | Read files in model input order | Positional file paths, such as `examples/features.pb` |
 | Choose outputs | Repeat `--fetch NAME` for each output |
 | Save large outputs or nonfinite values | `--out results` writes `output_0.pb`, `output_1.pb` and so on, replacing files with those names |
+| Use more CPU cores | Put `--threads 4` immediately after the path to split large matrix products and convolutions across up to four workers. |
+| See where time goes | `--profile trace.json` writes a Chrome Trace Event file. Open it in a compatible trace viewer such as Perfetto. |
+| Disable extra constant folding and pruning | Put `--no-optimize` after the path. |
+| Repeat a random draw | `--seed 42` sets the run seed. The default is zero. An explicit seed in the model takes precedence. |
 | Load separate weights | Put `--data weights.bin=/path/to/weights.bin` immediately after the model path, for both `inspect` and `run` |
+| Load a model with NCHWc convolution weights | Put `--nchwc-block 8` or `--nchwc-block 16` immediately after the path. Use the block width of the machine that exported the model. |
 
 For external weights, the name before `=` must match the model's `external_data.location`. Supply each file explicitly. The runtime never opens a path taken from the model.
+
+## Train a model
+
+Use an ONNX file that includes a training algorithm (`TrainingInfoProto`). The included [regression model](examples/regression.onnx) learns to predict `1` and `-2` from the two example rows.
+
+```sh
+./build/onnxrt train examples/regression.onnx --steps 12 --save build/fit.onnx \
+  --fetch loss examples/features.json examples/targets.json
+./build/onnxrt run build/fit.onnx examples/features.json
+```
+
+The saved model predicts approximately `[1.00011, -2.00020]`. To continue from the saved weights, step counter and optimizer state, use `--resume`.
+
+```sh
+./build/onnxrt train build/fit.onnx --resume --steps 2 --save build/next.onnx \
+  --fetch next_step examples/features.json examples/targets.json
+```
+
+Each step reuses the supplied batch. Use `--algorithm N` to choose a training graph, starting at zero. Put training options before `--fetch` and the input files. Omit `--save` to discard the updates. For a different batch each step, use the [Blood API](docs/BLOOD.md#training).
 
 ## Use it in Blood
 
@@ -72,8 +98,8 @@ blood run onnxrt.example.main
 
 ## Will my model work?
 
-This independent CPU runtime supports dense numeric and boolean tensors. It recognizes **173 standard ONNX operators and 17 Microsoft operators**, with support varying by data type, attribute and opset. Tested networks include MNIST, MobileNetV2 and SqueezeNet, including INT8 versions of MNIST and MobileNetV2.
+The runtime recognizes **255 operator names** across standard ONNX, ONNX-ML, preview training and two Microsoft domains. Tested networks include MNIST, MobileNetV2 and SqueezeNet, including INT8 versions of MNIST and MobileNetV2. The [compatibility guide](docs/OPERATORS.md) covers supported formats, data types, text and image processing, control flow and training limits.
 
-GPU execution, training, string and sequence tensors, and `.ort` files are unsupported. Use trusted models and check the [memory and size limits](docs/OPERATORS.md#resource-limits) before loading large networks.
+This independent port implements part of Microsoft's ONNX Runtime. Operator versions, attributes and data types affect compatibility. The CPU uses one worker by default. The optional Vulkan build accelerates 12 float32 operations and calls the CPU for other supported operations. Use trusted models, check the [memory and size limits](docs/OPERATORS.md#resource-limits) and compare sample predictions before relying on a new model.
 
 [Operator compatibility](docs/OPERATORS.md) · [Validation results](docs/VALIDATION.md) · [Third-party notices](THIRD_PARTY_NOTICES.md)

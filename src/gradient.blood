@@ -1,0 +1,353 @@
+/// Reverse accumulation over the part of the compiled plan between the
+/// independent variables and the scalar objective. Every value read during
+/// this pass is an implicit dependency of Gradient for fetches and liveness.
+namespace onnxrt
+
+priv fn prepare_gradient(s: InferenceSession, mut n: Node, mut implicit: Vec<u64>) fails { Error } {
+    let root = text_attr(n, "y", "")
+    let .Some(id) = s.slots.lookup(root) else { fail problem("unknown gradient objective '$root'") }
+    let xs = ml_list(n, "xs")?
+    let names = xs.s.clone()
+    if attr(n, "zs") is .Some(z) { for name in z.strings { names.push(name.clone()) } }
+    if xs.s.len() != n.outputs.len() || names != n.inputs || n.sources.contains(0) {
+        fail problem("Gradient expects inputs xs followed by zs and one output slot per x")
+    }
+    n.loss_slot = id
+    let depends = Vec.filled(s.initial.len(), false)
+    let stop: Set<u64> = []
+    for j in 0..n.sources.len() {
+        let v = n.sources[j]
+        if !stop.insert(v) { fail problem("duplicate gradient input") }
+        depends[v] = j < n.outputs.len() && !n.outputs[j].is_empty()
+    }
+    for f in s.steps {
+        let relevant = for src in f.sources { if depends[src] { break true } } else { false }
+        if relevant {
+            for dst in f.targets { if dst != 0 && !stop.contains(dst) { depends[dst] = true } }
+        }
+    }
+    let needed: Set<u64> = []
+    needed.insert(id)
+    implicit.push(id)
+    let k = s.steps.len()
+    while k > 0 {
+        k -= 1
+        let f = s.steps[k]
+        let active = false
+        for dst in f.targets {
+            if depends[dst] && !stop.contains(dst) && needed.contains(dst) {
+                if dst != f.targets[0] { fail problem("gradient of a secondary output of ${f.op} is unsupported") }
+                active = true
+            }
+        }
+        if !active { continue }
+        n.tape.push(k)
+        for src in f.sources {
+            if src != 0 && needed.insert(src) { implicit.push(src) }
+        }
+        if f.op == "Dropout" && present(f, 2) {
+            if f.targets.len() < 2 || f.targets[1] == 0 { fail problem("Dropout gradient requires its mask output") }
+            implicit.push(f.targets[1])
+        }
+    }
+    n.differentiate = move depends
+}
+
+priv fn backward(s: InferenceSession, frame: Vec<Tensor>, n: Node) -> Vec<Tensor> fails { Error } {
+    let loss_value = resolve(s.initial, frame, n.loss_slot)
+    require_float(loss_value)?
+    if loss_value.len() != 1 { fail problem("Gradient requires a scalar objective") }
+    let grad = Vec.filled(frame.len(), Tensor {})
+    grad[n.loss_slot] = Tensor.from_floats(loss_value.dtype, loss_value.dims.clone(), [1.0])?
+    for k in n.tape {
+        let f = s.steps[k]
+        let dst = f.targets[0]
+        if grad[dst].dtype is .Undefined { continue }
+        let dy = grad.replace(dst, Tensor {}) ?? Tensor {}
+        let y = resolve(s.initial, frame, dst)
+        let args: Vec<view Tensor> = []
+        for src in f.sources {
+            let item: view Tensor = resolve(s.initial, frame, src)
+            args.push(move item)
+        }
+        let mask: view Tensor = resolve(s.initial, frame, if f.targets.len() > 1 { f.targets[1] } else { 0 })
+        for j in 0..f.inputs.len() {
+            let src = f.sources[j]
+            if src == 0 || !n.differentiate[src] || !args[j].dtype.is_float() { continue }
+            if grad[src].dtype is .Undefined { grad[src] = zeros(args[j].dtype, args[j].dims.clone())? }
+            pullback(f, args, j, y, dy, mask, mut grad[src])?
+        }
+    }
+    let out: Vec<Tensor> = []
+    for j in 0..n.targets.len() {
+        let src = n.sources[j]
+        let x = resolve(s.initial, frame, src)
+        require_float(x)?
+        if grad[src].dtype is .Undefined { out.push(zeros(x.dtype, x.dims.clone())?) }
+        else { out.push(grad.replace(src, Tensor {}) ?? Tensor {}) }
+    }
+    out
+}
+
+priv fn pullback(n: Node, a: Vec<view Tensor>, side: u64, y: Tensor, dy: Tensor, mask: Tensor, mut dx: Tensor) fails { Error } {
+    let x = a[side]
+    if n.op == "Conv" || n.op == "ConvTranspose" {
+        conv_derivative(n, a[0], a[1], side, dy, mut dx)?
+        return
+    }
+    if n.kernel is .Pool { pool_derivative(n, x, y, dy, mut dx)?; return }
+    if n.kernel is .Clip {
+        let lo = if present(n, 1) { a[1].f[0] } else { float_attr(n, "min", std.f64.NEG_INFINITY) }
+        let hi = if present(n, 2) { a[2].f[0] } else { float_attr(n, "max", std.f64.INFINITY) }
+        for j in 0..dy.len() {
+            if a[0].f[j] < lo { if side == 1 { dx.f[0] += dy.f[j] } }
+            else if a[0].f[j] > hi { if side == 2 { dx.f[0] += dy.f[j] } }
+            else if side == 0 { dx.f[j] += dy.f[j] }
+        }
+        return
+    }
+    if n.kernel is .Matrix { matrix_derivative(n, a, side, dy, mut dx)?; return }
+    if n.kernel is .Reduce { reduction_derivative(n, a, y, dy, mut dx)?; return }
+    if n.kernel is .Loss {
+        if side != 0 { fail problem("gradient of class weights is unsupported") }
+        loss_derivative(n, a, dy, mut dx)?
+        return
+    }
+    if n.kernel is .Softmax { softmax_derivative(n, y, dy, mut dx)?; return }
+    if n.kernel is .Reshape | .Identity | .Cast {
+        if side == 0 { for j in 0..dx.len() { dx.f[j] += dy.f[j] } }
+        return
+    }
+    if n.kernel is .Transpose {
+        let order = ints_attr(n, "perm")
+        let steps = strides(x.dims)
+        let permuted: Vec<u64> = []
+        for j in 0..steps.len() {
+            let k = if order.is_empty() { steps.len() - 1 - j } else { axis_index(order[j], steps.len())? }
+            permuted.push(steps[k])
+        }
+        for j in 0..dy.len() { dx.f[offset(j, y.dims, permuted)] += dy.f[j] }
+        return
+    }
+    if n.op == "Dropout" {
+        if side != 0 { return }
+        let train = present(n, 2) && condition(a[2])?
+        let p = if train && present(n, 1) { a[1].f[0] } else if train { 0.5 } else { 0.0 }
+        for j in 0..dy.len() { if !train || truth(mask, j) { dx.f[j] += dy.f[j] / (1.0 - p) } }
+        return
+    }
+    if n.kernel is .Unary {
+        for j in 0..dy.len() {
+            let u = x.f[j]
+            let v = y.f[j]
+            let slope: f64 = match n.op {
+                "Sigmoid" => v * (1.0 - v), "Tanh" => 1.0 - v * v,
+                "Relu" => if u > 0.0 { 1.0 } else { 0.0 },
+                "LeakyRelu" => if u >= 0.0 { 1.0 } else { float_attr(n, "alpha", 0.01) },
+                "Elu" => if u >= 0.0 { 1.0 } else { v + float_attr(n, "alpha", 1.0) },
+                "Softplus" => sigmoid(u), "Softsign" => 1.0 / (1.0 + u.abs()).pow(2.0),
+                "Neg" => -1.0, "Sqrt" => 0.5 / v, "Exp" => v, "Log" => 1.0 / u,
+                "Abs" => if u == 0.0 { 0.0 } else { 1.0f64.copysign(u) },
+                "Reciprocal" => -v * v, "Sin" => u.cos(), "Cos" => -u.sin(), "Tan" => 1.0 + v * v,
+                "Erf" => 1.1283791670955126 * (-u * u).exp(),
+                "Gelu" if text_attr(n, "approximate", "none") == "none" =>
+                    0.5 * (-u / 1.4142135623730951).erfc() + 0.3989422804014327 * u * (-0.5 * u * u).exp(),
+                _ => fail problem("unsupported gradient of ${n.op}"),
+            }
+            dx.f[j] += slope * dy.f[j]
+        }
+        return
+    }
+    let steps = aligned(x.dims, y.dims)?
+    let other: Vec<u64> = []
+    if n.kernel is .Binary { other = aligned(a[1 - side].dims, y.dims)? }
+    for j in 0..dy.len() {
+        let p = offset(j, y.dims, steps)
+        let u = x.f[p]
+        let v = if n.kernel is .Binary { as_float(a[1 - side], offset(j, y.dims, other)) } else { 0.0 }
+        let slope: f64 = match n.op {
+            "Sum" | "Add" | "Expand" => 1.0,
+            "Mean" => 1.0 / a.len().to_f64(),
+            "Sub" => if side == 0 { 1.0 } else { -1.0 },
+            "Mul" => v, "Div" => if side == 0 { 1.0 / v } else { -v / (u * u) },
+            "Pow" => if side == 0 { v * u.pow(v - 1.0) } else { y.f[j] * v.ln() },
+            "PRelu" => if side == 0 { if u < 0.0 { v } else { 1.0 } } else { v.min(0.0) },
+            _ => fail problem("unsupported gradient of ${n.op}"),
+        }
+        dx.f[p] += slope * dy.f[j]
+    }
+}
+
+priv fn reduction_derivative(n: Node, a: Vec<view Tensor>, y: Tensor, dy: Tensor, mut dx: Tensor) fails { Error } {
+    let x = a[0]
+    let axes = axes_input(n, a, 1, "axes")?
+    let all = axes.is_empty() && int_attr(n, "noop_with_empty_axes", 0) == 0
+    let mask = axes_mask(axes, x.dims.len())?
+    let shape = x.dims.clone()
+    for j in 0..shape.len() { if all || mask[j] { shape[j] = 1 } }
+    let steps = aligned(shape, x.dims)?
+    for j in 0..x.len() {
+        let k = offset(j, x.dims, steps)
+        let slope: f64 = if axes.is_empty() && !all { 1.0 } else { match n.op {
+            "ReduceSum" => 1.0, "ReduceMean" => y.len().to_f64() / x.len().to_f64(),
+            "ReduceSumSquare" => 2.0 * x.f[j],
+            "ReduceL1" => if x.f[j] == 0.0 { 0.0 } else { 1.0f64.copysign(x.f[j]) },
+            "ReduceL2" => if y.f[k] == 0.0 { 0.0 } else { x.f[j] / y.f[k] },
+            "ReduceLogSum" => (-y.f[k]).exp(), "ReduceLogSumExp" => (x.f[j] - y.f[k]).exp(),
+            _ => fail problem("unsupported gradient of ${n.op}"),
+        } }
+        dx.f[j] += slope * dy.f[k]
+    }
+}
+
+priv fn matrix_derivative(n: Node, a: Vec<view Tensor>, side: u64, dy: Tensor, mut dx: Tensor) fails { Error } {
+    if side == 2 {
+        let steps = aligned(dx.dims, dy.dims)?
+        let beta = float_attr(n, "beta", 1.0)
+        for j in 0..dy.len() { dx.f[offset(j, dy.dims, steps)] += beta * dy.f[j] }
+        return
+    }
+    let left = a[0].dims.clone()
+    let right = a[1].dims.clone()
+    if left.len() == 1 { left = [1, left[0]] }
+    if right.len() == 1 { right.push(1) }
+    let ta = n.op != "MatMul" && int_attr(n, "transA", 0) != 0
+    let tb = n.op != "MatMul" && int_attr(n, "transB", 0) != 0
+    let p = left.len() - 2
+    let q = right.len() - 2
+    let m = if ta { left[p + 1] } else { left[p] }
+    let k = if ta { left[p] } else { left[p + 1] }
+    let cols = if tb { right[q] } else { right[q + 1] }
+    let batch = broadcast(left.view_of()[0..p], right.view_of()[0..q])?
+    let sa = aligned(left.view_of()[0..p], batch)?
+    let sb = aligned(right.view_of()[0..q], batch)?
+    let alpha = float_attr(n, "alpha", 1.0)
+    for b in 0..product(batch) {
+        let ax = offset(b, batch, sa) * m * k
+        let bw = offset(b, batch, sb) * k * cols
+        for row in 0..m {
+            for col in 0..cols {
+                let v = alpha * dy.f[(b * m + row) * cols + col]
+                for j in 0..k {
+                    let l = ax + (if ta { j * m + row } else { row * k + j })
+                    let r = bw + (if tb { col * k + j } else { j * cols + col })
+                    if side == 0 { dx.f[l] += v * a[1].f[r] } else { dx.f[r] += v * a[0].f[l] }
+                }
+            }
+        }
+    }
+}
+
+priv fn softmax_derivative(n: Node, y: Tensor, dy: Tensor, mut dx: Tensor) fails { Error } {
+    if n.op == "Hardmax" { fail problem("Hardmax has no gradient") }
+    if y.len() == 0 { return }
+    let legacy = n.version < 13
+    let axis = axis_index(int_attr(n, "axis", if legacy { 1 } else { -1 }), y.dims.len())?
+    let inner = if legacy { 1 } else { product(y.dims.view_of()[axis + 1..y.dims.len()]) }
+    let width = if legacy { product(y.dims.view_of()[axis..y.dims.len()]) } else { y.dims[axis] }
+    for j in 0..y.len() / width {
+        let start = (j / inner) * inner * width + j % inner
+        let sum: f64 = 0.0
+        for k in 0..width {
+            let pos = start + k * inner
+            sum += if n.op == "Softmax" { dy.f[pos] * y.f[pos] } else { dy.f[pos] }
+        }
+        for k in 0..width {
+            let pos = start + k * inner
+            dx.f[pos] += if n.op == "Softmax" { y.f[pos] * (dy.f[pos] - sum) } else { dy.f[pos] - y.f[pos].exp() * sum }
+        }
+    }
+}
+
+priv fn loss_derivative(n: Node, a: Vec<view Tensor>, dy: Tensor, mut dx: Tensor) fails { Error } {
+    let x = a[0]
+    let labels = a[1]
+    let inner = product(x.dims.view_of()[2..x.dims.len()])
+    let classes = x.dims[1]
+    let entropy = n.op == "SoftmaxCrossEntropyLoss"
+    let probs = if entropy { softmax(Node { op: "Softmax", version: 13, attrs: [Attribute { name: "axis", int_value: 1 }] }, x)? } else { Tensor {} }
+    let reduction = text_attr(n, "reduction", "mean")
+    let total: f64 = 0.0
+    for v in labels.i {
+        if attr(n, "ignore_index") is .Some(ignore) && v == ignore.int_value { continue }
+        total += if present(n, 2) { a[2].f[v.to_u64()] } else { 1.0 }
+    }
+    for j in 0..labels.len() {
+        let v = labels.i[j]
+        if attr(n, "ignore_index") is .Some(ignore) && v == ignore.int_value { continue }
+        let scale = dy.f[if reduction == "none" { j } else { 0 }]
+        if reduction == "mean" { scale /= total }
+        if present(n, 2) { scale *= a[2].f[v.to_u64()] }
+        for c in 0..classes {
+            let idx = (j / inner * classes + c) * inner + j % inner
+            if entropy { dx.f[idx] += scale * probs.f[idx] }
+            if c == v.to_u64() { dx.f[idx] -= scale }
+        }
+    }
+}
+
+// Reuse the forward window table, including the negative padding markers.
+// Each valid connection contributes to both endpoints of the product.
+priv fn conv_derivative(n: Node, x: Tensor, w: Tensor, side: u64, dy: Tensor, mut dx: Tensor) fails { Error } {
+    let trans = n.op == "ConvTranspose"
+    let groups = int_attr(n, "group", 1).to_u64()
+    let channels = x.dims[1]
+    let filters = dy.dims[1]
+    let cin = channels / groups
+    let cout = filters / groups
+    let spatial = x.dims.view_of()[2..x.dims.len()]
+    let win = make_windows(n, spatial, w.dims.view_of()[2..w.dims.len()], trans)?
+    let pixels = product(spatial)
+    for b in 0..x.dims[0] {
+        for f in 0..filters {
+            let first = f / cout * cin
+            for j in 0..win.size {
+                let v = dy.f[(b * filters + f) * win.size + j]
+                if side == 2 { dx.f[f] += v; continue }
+                for c in 0..cin {
+                    let start = (b * channels + first + c) * pixels
+                    let filter = if trans { (first + c) * cout + f % cout } else { f * cin + c }
+                    for z in 0..win.width {
+                        let p = win.table[j * win.width + z]
+                        if p < 0 { continue }
+                        let i = start + p.to_u64()
+                        let k = filter * win.width + z
+                        if side == 0 { dx.f[i] += v * w.f[k] } else { dx.f[k] += v * x.f[i] }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn pool_derivative(n: Node, x: Tensor, y: Tensor, dy: Tensor, mut dx: Tensor) fails { Error } {
+    let spatial = x.dims.view_of()[2..x.dims.len()]
+    let kernel = if n.op.starts_with("Global") { spatial.to_vec() } else { dimensions(ints_attr(n, "kernel_shape"))? }
+    let win = make_windows(n, spatial, kernel, false)?
+    let pixels = product(spatial)
+    let include = int_attr(n, "count_include_pad", 0) != 0
+    let maximum = n.op.ends_with("MaxPool")
+    let lp = n.op.ends_with("LpPool")
+    let p = int_attr(n, "p", 2).to_f64()
+    for j in 0..dy.len() {
+        let base = j / win.size * pixels
+        let start = j % win.size * win.width
+        let num: u64 = 0
+        for z in 0..win.width {
+            let pos = win.table[start + z]
+            if pos >= 0 || (include && pos == -1) { num += 1 }
+        }
+        for z in 0..win.width {
+            let pos = win.table[start + z]
+            if pos < 0 { continue }
+            let at = base + pos.to_u64()
+            if maximum {
+                if x.f[at] == y.f[j] { dx.f[at] += dy.f[j]; break }
+            } else if lp {
+                if x.f[at] != 0.0 && y.f[j] != 0.0 {
+                    dx.f[at] += dy.f[j] * (x.f[at].abs() / y.f[j]).pow(p - 1.0).copysign(x.f[at])
+                }
+            } else { dx.f[at] += dy.f[j] / num.to_f64() }
+        }
+    }
+}

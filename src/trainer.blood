@@ -1,0 +1,186 @@
+/// A TrainingInfoProto algorithm shares its initializer slots with the
+/// inference graph. Commit the complete update list only after validating
+/// every replacement. The inference-only loader ignores this model field.
+namespace onnxrt
+
+pub struct TrainingSession {
+    priv plan: InferenceSession
+    priv bindings: Vec<(str, str)> = []
+    priv mutable_names: Set<str> = Set.new()
+    priv original: Vec<u8> = []
+    priv index: u64 = 0
+    priv streams: Streams = Streams {}
+}
+
+pub fn TrainingSession.inputs(t: TrainingSession) -> [ValueInfo] { t.plan.inputs() }
+pub fn TrainingSession.outputs(t: TrainingSession) -> [ValueInfo] { t.plan.outputs() }
+
+/// Select an algorithm by its zero-based position. Set resume to retain the
+/// current weights and optimizer state instead of applying initialization.
+pub fn TrainingSession.load(data: [u8], blobs: Map<str, Vec<u8>>, algorithm: u64, resume: bool) -> TrainingSession fails { Error } {
+    load_training(data, blobs, algorithm, resume) catch {
+        proto.Error { at, fault } => fail problem("invalid training model at byte $at ($fault)"),
+        _ => ?,
+    }
+}
+
+priv fn load_training(data: [u8], blobs: Map<str, Vec<u8>>, index: u64, resume: bool) -> TrainingSession fails { Error, proto.Error } {
+    let (graph, version, ir, catalog) = parse_model(data, blobs)?
+    // An initializer can be reassigned even when it is absent from graph.input.
+    catalog.options.optimize = false
+    let main = reader(data)?
+    let pos: u64 = 0
+    let field: Option<proto.Field> = .None
+    while main.next(data)? is .Some(f) {
+        if f.number() != 20 { continue }
+        if pos == index { field = .Some(f); break }
+        pos += 1
+    }
+    let .Some(training) = field else { fail problem("model has no training algorithm $index") }
+    let entry = main.bytes_view(data, training)?
+    let r = reader(entry)?
+    let init: Option<proto.Field> = .None
+    let algorithm: Option<proto.Field> = .None
+    let bindings: Vec<(str, str)> = []
+    let setup: Vec<(str, str)> = []
+    while r.next(entry)? is .Some(f) {
+        match f.number() {
+            1 => init = .Some(f),
+            2 => algorithm = .Some(f),
+            3 => setup.push(external_field(r.bytes_view(entry, f)?)?),
+            4 => bindings.push(external_field(r.bytes_view(entry, f)?)?),
+            _ => (),
+        }
+    }
+    let .Some(body) = algorithm else { fail problem("missing training algorithm graph") }
+    let extra = parse_graph(r.bytes_view(entry, body)?, blobs, false)?
+    for info in move extra.inputs { graph.inputs.push(move info) }
+    for info in move extra.outputs { graph.outputs.push(move info) }
+    for weight in move extra.weights { graph.weights.push(move weight) }
+    for node in move extra.nodes { graph.nodes.push(move node) }
+    let names: Set<str> = []
+    for pair in graph.weights {
+        let (key, _) = pair
+        names.insert(key.clone())
+    }
+    let plan = compile_plan(move graph, version, ir, blobs, 0, catalog)?
+    let mutable_names: Set<str> = []
+    for pair in bindings {
+        let (key, value) = pair
+        if !names.contains(key) || !mutable_names.insert(key.clone()) { fail problem("invalid update destination '$key'") }
+        let found = for info in plan.outputs { if info.name == value { break true } } else { false }
+        if !found { fail problem("missing update output '$value'") }
+    }
+    for pair in setup {
+        let (key, _) = pair
+        if !names.contains(key) { fail problem("invalid initialization destination '$key'") }
+        mutable_names.insert(key.clone())
+    }
+    if !resume && !setup.is_empty() {
+        let .Some(start) = init else { fail problem("missing initialization graph") }
+        let g = parse_graph(r.bytes_view(entry, start)?, blobs, false)?
+        let initial = compile_plan(move g, version, ir, blobs, 0, catalog)?
+        let outputs = initial.run(Map.new())?
+        apply_updates(mut plan, setup, outputs)?
+    }
+    TrainingSession { plan, bindings, mutable_names, original: data.to_vec(), index }
+}
+
+priv fn apply_updates(mut plan: InferenceSession, bindings: Vec<(str, str)>, outputs: Map<str, Tensor>) fails { Error } {
+    let updates: Vec<(u64, Tensor)> = []
+    for pair in bindings {
+        let (key, value) = pair
+        let .Some(id) = plan.slots.lookup(key) else { fail problem("unknown initializer '$key'") }
+        let .Some(next) = outputs.get_view(value) else { fail problem("missing training output '$value'") }
+        if next.kind != plan.initial[id].kind || next.dtype != plan.initial[id].dtype || next.dims != plan.initial[id].dims {
+            fail problem("incompatible update for '$key'")
+        }
+        updates.push((id, next.to_owned()))
+    }
+    for pair in move updates {
+        let (slot, v) = move pair
+        plan.initial[slot] = move v
+    }
+}
+
+pub fn TrainingSession.step(mut t: TrainingSession, move feeds: Map<str, Tensor>) -> Map<str, Tensor> fails { Error } {
+    provide { Cpu, Serial } { advance(mut t, move feeds)? }
+}
+
+pub fn TrainingSession.step_with_provider(mut t: TrainingSession, move feeds: Map<str, Tensor>) -> Map<str, Tensor> needs { ExecutionProvider, std.tasks.Tasks } fails { Error } {
+    provide { Parallel } { advance(mut t, move feeds)? }
+}
+
+priv fn advance(mut t: TrainingSession, move feeds: Map<str, Tensor>) -> Map<str, Tensor> needs { ExecutionProvider, CpuSchedule } fails { Error } {
+    let values = provide { NoTrace } { evaluate(t.plan, move feeds, [], mut t.streams)? }
+    apply_updates(mut t.plan, t.bindings, values)?
+    values
+}
+
+// Keep unknown fields, metadata, graph structure and other algorithms
+// byte-for-byte. Replace only the named initializers that can be updated.
+priv fn checkpoint_graph(t: TrainingSession, data: [u8]) -> Vec<u8> fails { Error, proto.Error } {
+    let r = reader(data)?
+    let w = proto.Writer.new()
+    while r.next(data)? is .Some(f) {
+        if f.number() == 5 || f.number() == 15 {
+            let item = r.bytes_view(data, f)?
+            let tr = reader(item)?
+            let name = ""
+            while tr.next(item)? is .Some(k) {
+                if f.number() == 5 && k.number() == 8 { name = tr.string(item, k)?; break }
+                if f.number() == 15 && k.number() == 1 {
+                    let values = tr.bytes_view(item, k)?
+                    let vr = reader(values)?
+                    while vr.next(values)? is .Some(j) {
+                        if j.number() == 8 { name = vr.string(values, j)?; break }
+                    }
+                    break
+                }
+            }
+            if t.mutable_names.contains(name) {
+                let .Some(slot) = t.plan.slots.lookup(name) else { fail problem("missing checkpoint variable") }
+                w.present_bytes(5, t.plan.initial[slot].encode(name))
+                continue
+            }
+        }
+        w.raw(f.raw(data))
+    }
+    proto.Writer.finish(move w)
+}
+
+priv fn write_checkpoint(t: TrainingSession) -> Vec<u8> fails { Error, proto.Error } {
+    let data = t.original.view_of()
+    let r = reader(data)?
+    let w = proto.Writer.new()
+    let index: u64 = 0
+    while r.next(data)? is .Some(f) {
+        if f.number() == 7 {
+            w.present_bytes(7, checkpoint_graph(t, r.bytes_view(data, f)?)?)
+            continue
+        }
+        if f.number() == 20 {
+            index += 1
+            if index - 1 == t.index {
+                let entry = r.bytes_view(data, f)?
+                let tr = reader(entry)?
+                let part = proto.Writer.new()
+                while tr.next(entry)? is .Some(k) {
+                    if k.number() == 2 { part.present_bytes(2, checkpoint_graph(t, tr.bytes_view(entry, k)?)?) }
+                    else { part.raw(k.raw(entry)) }
+                }
+                w.present_bytes(20, proto.Writer.finish(move part))
+                continue
+            }
+        }
+        w.raw(f.raw(data))
+    }
+    proto.Writer.finish(move w)
+}
+
+pub fn TrainingSession.checkpoint(t: TrainingSession) -> Vec<u8> fails { Error } {
+    write_checkpoint(t) catch {
+        proto.Error { at, .. } => fail problem("invalid checkpoint data at byte $at"),
+        _ => ?,
+    }
+}

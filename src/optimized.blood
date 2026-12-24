@@ -1,0 +1,79 @@
+/// Microsoft layout optimizations. Keep internal activations in NCHW and
+/// undo the exporter's channel blocking on constant filters once at load.
+namespace onnxrt
+
+pub struct SessionOptions {
+    /// Fold small constant expressions and prune unused inference steps.
+    pub optimize: bool = true
+    /// Maximum number of independent output chunks per CPU kernel.
+    pub threads: u64 = 1
+    /// NCHWc block width used by the exporting CPU. The model omits it.
+    pub nchwc_block: u64 = 0
+    /// Fully qualified custom operator names accepted by a provider.
+    pub extensions: Vec<str> = []
+}
+
+priv fn reorder_channels(x: Tensor, last: bool) -> Tensor fails { Error } {
+    let rank = x.dims.len()
+    if rank < 3 { fail problem("expected spatial dimensions") }
+    let perm: Vec<i64> = [0]
+    if last {
+        for j in 2..rank { perm.push(j.to_i64()) }
+        perm.push(1)
+    } else {
+        perm.push(rank.to_i64() - 1)
+        for j in 1..rank - 1 { perm.push(j.to_i64()) }
+    }
+    transpose(Node { attrs: [Attribute { name: "perm", ints: perm }] }, x)?
+}
+
+priv fn unpack_filters(w: Tensor, block: u64) -> Tensor fails { Error } {
+    if block != 8 && block != 16 { fail problem("NCHWc weights require --nchwc-block 8 or 16 from the exporting CPU") }
+    require_float(w)?
+    if w.dims.len() != 4 || w.dims[0] % block != 0 || (w.dims[1] >= block && w.dims[1] % block != 0) {
+        fail problem("incompatible NCHWc block width and filter dimensions")
+    }
+    let y = zeros(w.dtype, w.dims.clone())?
+    let channels = w.dims[1]
+    let kernel = w.dims[2] * w.dims[3]
+    let pack = if channels < block { 1 } else { block }
+    for o in 0..w.dims[0] {
+        for c in 0..channels {
+            let group = (o / block * channels + c / pack * pack) * kernel
+            for j in 0..kernel {
+                let src = (group + j * pack + c % pack) * block + o % block
+                y.f[(o * channels + c) * kernel + j] = w.f[src]
+            }
+        }
+    }
+    y
+}
+
+priv fn nchwc(n: Node, x: Tensor) -> Tensor fails { Error } {
+    let last = int_attr(n, "channels_last", 0) != 0
+    if n.op.ends_with(".ReorderInput") {
+        if last { return reorder_channels(x, false)? }
+        return x.clone()
+    }
+    if n.op.ends_with(".ReorderOutput") {
+        let c = int_attr(n, "channels", 0)
+        if x.dims.len() != 4 || c <= 0 || c.to_u64() > x.dims[1] { fail problem("invalid ReorderOutput channels") }
+        let shape = x.dims.clone()
+        shape[1] = c.to_u64()
+        let y = zeros(x.dtype, move shape)?
+        let plane = x.dims[2] * x.dims[3]
+        let step = plane * c.to_u64()
+        for j in 0..y.len() { copy_at(mut y, j, x, j / step * x.dims[1] * plane + j % step) }
+        return if last { reorder_channels(y, true)? } else { move y }
+    }
+    let op = if n.op.ends_with(".GlobalAveragePool") { "GlobalAveragePool" }
+        else if n.op.ends_with(".GlobalMaxPool") { "GlobalMaxPool" }
+        else if n.op.ends_with(".AveragePool") { "AveragePool" } else { "MaxPool" }
+    let step = Node { op, attrs: n.attrs.clone() }
+    if n.op == "com.microsoft.NhwcMaxPool" {
+        let result = pool(step, reorder_channels(x, false)?)?
+        return reorder_channels(result[0], true)?
+    }
+    let result = pool(step, x)?
+    result.pop() ?? Tensor {}
+}

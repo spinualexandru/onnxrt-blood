@@ -20,7 +20,32 @@ def tensor(file):
     return numpy_helper.to_array(onnx.TensorProto.FromString(file.read_bytes()))
 
 
+def value(file, spec):
+    """Backend files use the protobuf matching the declared graph type."""
+    kind = spec.type.WhichOneof("value")
+    if kind == "sequence_type":
+        return numpy_helper.to_list(onnx.SequenceProto.FromString(file.read_bytes()))
+    if kind == "optional_type":
+        return numpy_helper.to_optional(onnx.OptionalProto.FromString(file.read_bytes()))
+    if kind == "map_type":
+        return numpy_helper.to_dict(onnx.MapProto.FromString(file.read_bytes()))
+    return tensor(file)
+
+
 def compare(actual, expected):
+    if expected is None:
+        assert actual is None
+        return
+    if isinstance(expected, (list, tuple)):
+        assert isinstance(actual, (list, tuple)) and len(actual) == len(expected)
+        for x, y in zip(actual, expected):
+            compare(x, y)
+        return
+    if isinstance(expected, dict):
+        assert isinstance(actual, dict) and actual.keys() == expected.keys()
+        for key in expected:
+            compare(np.asarray(actual[key]), np.asarray(expected[key]))
+        return
     if actual.dtype != expected.dtype or actual.shape != expected.shape:
         raise AssertionError(f"{actual.dtype}{actual.shape} != {expected.dtype}{expected.shape}")
     if actual.dtype.name.startswith(("float4", "float8")):
@@ -51,23 +76,56 @@ def run(binary, model, data, out, against_ort):
         if p.returncode == 1 and msg.startswith("onnxrt: "):
             return "rejected", msg[8:]
         return "crash", f"exit {p.returncode} {msg[:300]}"
+    graph = onnx.load(model, load_external_data=False).graph
+    initializers = {v.name for v in graph.initializer}
+    specs = [v for v in graph.input if v.name not in initializers]
+    def feeds():
+        return [value(file, spec) for file, spec in zip(inputs, specs, strict=True)]
+
+    def check_saved():
+        assert len(expected) == len(graph.output) == len(list(out.glob("output_*.pb")))
+        for j, spec in enumerate(graph.output):
+            file = data / f"output_{j}.pb"
+            compare(value(out / file.name, spec), value(file, spec))
+
+    def check_computed(values):
+        assert len(values) == len(graph.output) == len(list(out.glob("output_*.pb")))
+        for j, (result, spec) in enumerate(zip(values, graph.output)):
+            compare(value(out / f"output_{j}.pb", spec), result)
+
+    def unseeded(nodes):
+        return [n for n in nodes if not n.domain and n.op_type in
+                {"Bernoulli", "RandomUniform", "RandomNormal",
+                 "RandomUniformLike", "RandomNormalLike"}
+                and not any(a.name == "seed" for a in n.attribute)]
+
+    def check_replay():
+        # An unseeded fixture records a particular draw. Compare the output
+        # of the unmodified Blood model with the reference evaluator using
+        # the documented session seed. Keep this out of both match totals.
+        from onnx.reference import ReferenceEvaluator
+        replay = onnx.load(model)
+        random = unseeded(replay.graph.node)
+        if len(random) != 1:
+            raise ValueError("not a single unseeded random operator")
+        random[0].attribute.append(onnx.helper.make_attribute("seed", 0.0))
+        evaluator = ReferenceEvaluator(replay)
+        mapping = dict(zip(evaluator.input_names, feeds(), strict=True))
+        check_computed(evaluator.run(None, mapping))
+
     if against_ort:
         from oracle import reference
         try:
-            values = reference(model, [tensor(file) for file in inputs])
+            values = reference(model, feeds())
         except Exception as error:
             return "ort_unavailable", str(error).strip()[:300]
         try:
-            assert len(values) == len(list(out.glob("output_*.pb")))
-            for j, value in enumerate(values):
-                compare(tensor(out / f"output_{j}.pb"), value)
+            check_computed(values)
         except AssertionError as error:
             # Keep disagreements between the two references visible in both
             # directions. A failure against both remains a hard failure.
             try:
-                assert len(values) == len(expected) == len(list(out.glob("output_*.pb")))
-                for file in expected:
-                    compare(tensor(out / file.name), tensor(file))
+                check_saved()
             except Exception:
                 return "mismatch", str(error).strip()[:500]
             return "matches_fixture_only", str(error).strip()[:500]
@@ -75,33 +133,29 @@ def run(binary, model, data, out, against_ort):
             return "mismatch", str(error).strip()[:500]
         return "passed", ""
     try:
-        if len(list(out.glob("output_*.pb"))) != len(expected):
-            raise AssertionError("incorrect number of outputs")
-        for file in expected:
-            compare(tensor(out / file.name), tensor(file))
+        check_saved()
     except Exception as error:
         # Keep fixture differences visible even when the CPU provider agrees.
         try:
             from oracle import reference
-            oracle = reference(model, [tensor(file) for file in inputs])
+            oracle = reference(model, feeds())
         except Exception:
             # Some newer opsets have no kernel in the pinned CPU provider.
             # Check the unmodified model against the ONNX evaluator too.
             try:
+                if unseeded(graph.node):
+                    check_replay()
+                    return "matches_seeded_evaluator", str(error).strip()[:500]
                 from onnx.reference import ReferenceEvaluator
                 evaluator = ReferenceEvaluator(str(model))
-                feeds = dict(zip(evaluator.input_names, map(tensor, inputs), strict=True))
-                values = evaluator.run(None, feeds)
-                assert len(values) == len(expected) == len(list(out.glob("output_*.pb")))
-                for j, value in enumerate(values):
-                    compare(tensor(out / f"output_{j}.pb"), value)
+                mapping = dict(zip(evaluator.input_names, feeds(), strict=True))
+                values = evaluator.run(None, mapping)
+                check_computed(values)
             except Exception:
                 return "mismatch", str(error).strip()[:500]
             return "matches_evaluator_only", str(error).strip()[:500]
         try:
-            assert len(oracle) == len(expected) == len(list(out.glob("output_*.pb")))
-            for j, value in enumerate(oracle):
-                compare(tensor(out / f"output_{j}.pb"), value)
+            check_computed(oracle)
         except Exception:
             return "mismatch", str(error).strip()[:500]
         return "matches_ort_only", str(error).strip()[:500]
@@ -129,7 +183,7 @@ def main():
                 counts[status] += 1
                 results[key] = [status, detail]
                 if status not in {"passed", "rejected", "ort_unavailable", "matches_ort_only",
-                                  "matches_fixture_only", "matches_evaluator_only"}:
+                                  "matches_fixture_only", "matches_evaluator_only", "matches_seeded_evaluator"}:
                     print(key, status, detail[:200])
     if args.report:
         args.report.write_text(json.dumps(results, indent=2) + "\n")
@@ -137,7 +191,7 @@ def main():
     good = counts["passed"]
     if not args.strict:
         good += sum(counts[k] for k in ("rejected", "matches_ort_only", "matches_fixture_only",
-                                       "matches_evaluator_only", "ort_unavailable"))
+                                       "matches_evaluator_only", "matches_seeded_evaluator", "ort_unavailable"))
     return 0 if counts["passed"] and good == len(results) else 1
 
 

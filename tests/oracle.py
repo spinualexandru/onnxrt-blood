@@ -1,4 +1,6 @@
 """Execution through the reference CPU provider for differential tests only."""
+from copy import deepcopy
+
 import ml_dtypes
 import numpy as np
 import onnxruntime as ort
@@ -17,4 +19,6 @@ def reference(model, inputs):
     for j, spec in enumerate(session.get_outputs()):
         if spec.type == "tensor(float8e4m3fn)" and values[j].dtype == np.uint8:
             values[j] = values[j].view(ml_dtypes.float8_e4m3fn)
-    return values
+    # Sequence outputs may borrow the binding's input/session storage.
+    # Own their arrays before the feeds and session leave this scope.
+    return [deepcopy(v) if isinstance(v, (list, dict)) else v for v in values]

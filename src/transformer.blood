@@ -1,0 +1,166 @@
+/// Microsoft transformer fusions. Reuse the standard attention, projection
+/// and normalization kernels after unpacking the provider-specific layouts.
+namespace onnxrt
+
+priv fn packed_lane(data: Tensor, base: u64, index: u64, bits: u64) -> f64 {
+    let pos = index * bits
+    let at = base + pos / 8
+    let word = data.i[at]
+    if pos % 8 + bits > 8 { word |= data.i[at + 1] << 8 }
+    ((word >> (pos % 8).to_i64()) & ((1 << bits.to_i64()) - 1)).to_f64()
+}
+
+// Iterate blocks in storage order, with no full-size float copy of B.
+priv fn nbit_matrix(n: Node, a: Vec<view Tensor>) -> Tensor fails { Error } {
+    let x = a[0]
+    let w = a[1]
+    require_float(x)?
+    require_float(a[2])?
+    let k0 = int_attr(n, "K", 0)
+    let cols0 = int_attr(n, "N", 0)
+    let bits0 = int_attr(n, "bits", 4)
+    let block0 = int_attr(n, "block_size", 0)
+    if k0 < 1 || cols0 < 1 || k0 > MAX_ELEMENTS.to_i64() || cols0 > MAX_ELEMENTS.to_i64() ||
+        bits0 < 2 || bits0 > 8 || block0 < 16 || block0 > MAX_ELEMENTS.to_i64() || (block0 & (block0 - 1)) != 0 ||
+        !(w.dtype is .UInt8) || x.dims.is_empty() || x.dims[x.dims.len() - 1].to_i64() != k0 {
+        fail problem("invalid MatMulNBits parameters")
+    }
+    let k = k0.to_u64()
+    let cols = cols0.to_u64()
+    let bits = bits0.to_u64()
+    let block = block0.to_u64()
+    let groups = (k + block - 1) / block
+    let bytes = block * bits / 8
+    let stride = (groups * bits + 7) / 8
+    if w.dims != [cols, groups, bytes] || a[2].len() != cols * groups { fail problem("invalid packed matrix size") }
+    if present(n, 3) {
+        if a[3].dtype is .UInt8 {
+            if a[3].len() != cols * stride { fail problem("wrong packed zero point count") }
+        } else {
+            require_float(a[3])?
+            if a[3].len() != cols * groups { fail problem("wrong zero point count") }
+        }
+    }
+    if present(n, 4) {
+        require_indices(a[4])?
+        if a[4].len() != k { fail problem("invalid group index size") }
+        for g in a[4].i { if g < 0 || g.to_u64() >= groups { fail problem("group index outside matrix") } }
+    }
+    if present(n, 5) {
+        require_float(a[5])?
+        if a[5].len() != cols { fail problem("wrong bias size") }
+    }
+    let shape = x.dims.clone()
+    shape[shape.len() - 1] = cols
+    let y = zeros(x.dtype, move shape)?
+    let row = Vec.filled<f64>(k, 0.0)
+    for col in 0..cols {
+        for j in 0..k {
+            let g = if present(n, 4) { a[4].i[j].to_u64() } else { j / block }
+            let scale = a[2].f[col * groups + g]
+            let zero = if !present(n, 3) { (1u64 << (bits - 1)).to_f64() }
+                else if a[3].dtype is .UInt8 { packed_lane(a[3], col * stride, g, bits) }
+                else { a[3].f[col * groups + g] }
+            let code = packed_lane(w, (col * groups + j / block) * bytes, j % block, bits)
+            row[j] = (code - zero) * scale
+        }
+        for r in 0..x.len() / k {
+            let v = if present(n, 5) { a[5].f[col] } else { 0.0 }
+            for j in 0..k { v += x.f[r * k + j] * row[j] }
+            y.f[r * cols + col] = v
+        }
+    }
+    y
+}
+
+priv fn embedding_norm(n: Node, a: Vec<view Tensor>) -> Vec<Tensor> fails { Error } {
+    require_indices(a[0])?
+    if a[0].dims.len() != 2 || a[2].dims.len() != 2 || a[2].dims[1] == 0 { fail problem("invalid embedding shape") }
+    let batch = a[0].dims[0]
+    let len = a[0].dims[1]
+    let width = a[2].dims[1]
+    for j in 2..7 {
+        if j == 4 && !present(n, 4) { continue }
+        require_float(a[j])?
+        if j <= 4 && (a[j].dims.len() != 2 || a[j].dims[1] != width) { fail problem("embedding widths differ") }
+        if j > 4 && a[j].len() != width { fail problem("normalization parameter size mismatch") }
+    }
+    if present(n, 1) && !present(n, 4) { fail problem("segment IDs require segment embeddings") }
+    let optional: Vec<u64> = [1, 7, 8]
+    for j in optional {
+        if !present(n, j) { continue }
+        require_indices(a[j])?
+        if a[j].dims != a[0].dims && !(j == 8 && a[j].dims == [1, len]) { fail problem("incorrect ID shape") }
+    }
+    let sums = zeros(a[2].dtype, [batch, len, width])?
+    let mask = zeros(.Int32, [batch])?
+    let y = zeros(a[2].dtype, sums.dims.clone())?
+    let eps = float_attr(n, "epsilon", 1e-12)
+    for p in 0..a[0].len() {
+        let w = a[0].i[p]
+        let pos = if present(n, 8) { a[8].i[p % a[8].len()] } else { (p % len).to_i64() }
+        let seg = if present(n, 1) { a[1].i[p] } else { 0 }
+        if w < 0 || w.to_u64() >= a[2].dims[0] || pos < 0 || pos.to_u64() >= a[3].dims[0] ||
+            (present(n, 4) && (seg < 0 || seg.to_u64() >= a[4].dims[0])) { fail problem("embedding index out of bounds") }
+        if present(n, 7) { mask.i[p / len] += a[7].i[p] }
+        let avg: f64 = 0.0
+        for j in 0..width {
+            let extra = if present(n, 4) { a[4].f[seg.to_u64() * width + j] } else { 0.0 }
+            let v = a[2].f[w.to_u64() * width + j] + a[3].f[pos.to_u64() * width + j] + extra
+            sums.f[p * width + j] = v
+            avg += v
+        }
+        avg /= width.to_f64()
+        let ss: f64 = 0.0
+        for j in 0..width {
+            let d = sums.f[p * width + j] - avg
+            ss += d * d
+        }
+        let inv = 1.0 / (ss / width.to_f64() + eps).sqrt()
+        for j in 0..width {
+            y.f[p * width + j] = a[5].f[j] * (sums.f[p * width + j] - avg) * inv + a[6].f[j]
+        }
+    }
+    [move y, move mask, move sums]
+}
+
+priv fn fused_transformer(n: Node, a: Vec<view Tensor>) -> Vec<Tensor> needs { CpuSchedule } fails { Error } {
+    if n.op == "com.microsoft.MatMulNBits" { return [nbit_matrix(n, a)?] }
+    if n.op == "com.microsoft.EmbedLayerNormalization" { return embedding_norm(n, a)? }
+    if n.op == "com.microsoft.GemmFastGelu" {
+        let x = matrix(Node { op: "MatMul", threads: n.threads, sources: [1, 2] }, a)?
+        let with_bias = if present(n, 2) { binary(Node { op: "Add" }, x, a[2])? } else { move x }
+        return [unary(Node { op: "Gelu", attrs: [Attribute { name: "approximate", text: "tanh" }] }, with_bias)?]
+    }
+    if n.op == "com.microsoft.BiasSoftmax" {
+        let x = a[0]
+        require_float(x)?
+        same_type(x, a[1])?
+        let axis = axis_index(int_attr(n, "axis", 1), x.dims.len())?
+        let cols = product(x.dims.view_of()[axis..x.dims.len()])
+        let len = a[1].len()
+        if len == 0 || cols == 0 || len % cols != 0 || x.len() % len != 0 { fail problem("invalid softmax bias shape") }
+        let v = x.to_owned()
+        let inner = int_attr(n, "is_inner_broadcast", 0) != 0
+        for j in 0..x.len() {
+            let k = if inner { j / cols / (x.len() / len) * cols + j % cols } else { j % len }
+            v.f[j] += a[1].f[k]
+        }
+        return [softmax(Node { op: "Softmax", version: 11, attrs: n.attrs.clone() }, v)?]
+    }
+    let x = binary(Node { op: "Add" }, a[0], a[1])?
+    require_float(x)?
+    if x.dims.is_empty() { fail problem("expected a hidden dimension") }
+    let last = x.dims.len() - 1
+    let width = x.dims[last]
+    if width == 0 || width % 2 != 0 { fail problem("expected an even hidden width") }
+    let shape = x.dims.clone()
+    shape[last] /= 2
+    let y = zeros(x.dtype, move shape)?
+    for j in 0..y.len() {
+        let i = j / (width / 2) * width + j % (width / 2)
+        let z = x.f[i + width / 2]
+        y.f[j] = x.f[i] * z * 0.5 * (-z / 1.4142135623730951).erfc()
+    }
+    [move y]
+}

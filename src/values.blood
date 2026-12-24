@@ -1,0 +1,194 @@
+/// Non-dense ONNX values are decoded using the graph's declared type.
+/// TensorProto, SequenceProto, MapProto and OptionalProto share field numbers.
+namespace onnxrt
+
+pub fn Tensor.sequence(dtype: DType, move values: Vec<Tensor>) -> Tensor fails { Error } {
+    if dtype is .Undefined { fail problem("sequence element type required") }
+    if values.len() > MAX_SEQUENCE { fail problem("sequence limit exceeded") }
+    for v in values {
+        if !(v.kind is .Dense) || v.dtype != dtype { fail problem("inconsistent sequence element types") }
+    }
+    Tensor { kind: .Sequence, dtype, items: values }
+}
+
+/// MapProto stores a flat key vector alongside a sequence of values.
+pub fn Tensor.from_map(move keys: Tensor, move values: Tensor) -> Tensor fails { Error } {
+    if !(keys.kind is .Dense) || keys.dims.len() != 1 || !(values.kind is .Sequence) || keys.len() != values.items.len() {
+        fail problem("expected one key per map value")
+    }
+    if keys.dtype is .String {
+        let seen: Set<str> = []
+        for v in keys.s { if !seen.insert(v.clone()) { fail problem("duplicate map key") } }
+    } else {
+        if !(keys.dtype is .Int8 | .Int16 | .Int32 | .Int64 | .UInt8 | .UInt16 | .UInt32 | .UInt64) {
+            fail problem("map keys must be integers or strings")
+        }
+        let seen: Set<i64> = []
+        for v in keys.i { if !seen.insert(v) { fail problem("duplicate map key") } }
+    }
+    Tensor { kind: .MapValue, dtype: values.dtype, items: [move keys, move values] }
+}
+
+pub fn Tensor.optional(move value: Tensor) -> Tensor fails { Error } {
+    if value.dtype is .Undefined { fail problem("empty value has no element type") }
+    let kind: ValueKind = match value.kind {
+        .Dense => .Optional, .Sequence => .OptionalSequence,
+        _ => fail problem("expected a tensor or sequence"),
+    }
+    Tensor { kind, dtype: value.dtype, items: [move value] }
+}
+
+pub fn Tensor.empty_optional(dtype: DType, sequence: bool) -> Tensor {
+    Tensor { dtype, kind: if sequence { .OptionalSequence } else { .Optional } }
+}
+
+priv fn encode_container(x: Tensor, name: str) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, name)
+    if (x.kind is .Optional | .OptionalSequence) && x.items.is_empty() {
+        w.present_int64(2, 0)
+    } else if x.kind is .MapValue {
+        let keys = x.items[0]
+        w.int64(2, keys.dtype.code())
+        for key in keys.s { w.present_string(4, key) }
+        for key in keys.i { w.present_int64(3, key) }
+        w.present_bytes(5, x.items[1].encode(""))
+    } else if x.kind is .OptionalSequence {
+        w.int32(2, 3)
+        if !x.items.is_empty() { w.present_bytes(5, x.items[0].encode("")) }
+    } else if x.kind is .MapSequence {
+        w.int32(2, 4)
+        for v in x.items { w.present_bytes(6, v.encode("")) }
+    } else {
+        w.int32(2, 1)
+        for v in x.items { w.present_bytes(3, v.encode("")) }
+    }
+    proto.Writer.finish(move w)
+}
+
+priv fn parse_container(data: [u8], kind: ValueKind, dtype: DType, key: DType) -> Tensor fails { Error, proto.Error } {
+    let r = reader(data)?
+    let y = Tensor { kind, dtype }
+    let code: i64 = 0
+    let strings: Vec<str> = []
+    let ints: Vec<i64> = []
+    let expected: i64 = match kind {
+        .OptionalSequence => 3, .MapSequence => 4, .MapValue => key.code(), _ => 1,
+    }
+    while r.next(data)? is .Some(f) {
+        if f.number() == 1 { continue }
+        if f.number() == 2 { code = r.int64(data, f)?; continue }
+        if y.items.len() >= MAX_SEQUENCE { fail problem("sequence limit exceeded") }
+        if kind is .MapValue {
+            if f.number() == 3 { r.read_repeated_int64(data, f, mut ints)? }
+            if f.number() == 4 { strings.push(r.string(data, f)?) }
+            if f.number() == 5 { y.items.push(parse_container(r.bytes_view(data, f)?, .Sequence, dtype, key)?) }
+        } else if f.number() == 3 && expected == 1 {
+            let item = Tensor.decode(r.bytes_view(data, f)?)?
+            if item.dtype != dtype { fail problem("container element type mismatch") }
+            y.items.push(move item)
+        } else if f.number() == 5 && expected == 3 {
+            y.items.push(parse_container(r.bytes_view(data, f)?, .Sequence, dtype, key)?)
+        } else if f.number() == 6 && expected == 4 {
+            y.items.push(parse_container(r.bytes_view(data, f)?, .MapValue, dtype, key)?)
+        } else { fail problem("unexpected container element") }
+    }
+    if code != expected && !(code == 0 && y.items.is_empty() && kind is .Optional | .OptionalSequence) {
+        fail problem("incorrect container element code")
+    }
+    if kind is .MapValue {
+        if (key is .String && !ints.is_empty()) || (!(key is .String) && !strings.is_empty()) {
+            fail problem("map keys do not match the declared type")
+        }
+        let keys = if key is .String { Tensor.from_strings([strings.len()], move strings)? }
+            else { Tensor.from_ints(key, [ints.len()], move ints)? }
+        if y.items.len() != 1 || y.items[0].items.len() != keys.len() { fail problem("invalid map entries") }
+        let values = y.items.pop() ?? Tensor {}
+        return Tensor.from_map(move keys, move values)?
+    }
+    if (kind is .Optional | .OptionalSequence) && y.items.len() > 1 { fail problem("multiple optional values") }
+    y
+}
+
+pub fn ValueInfo.decode(info: ValueInfo, data: [u8]) -> Tensor fails { Error } {
+    if info.sparse {
+        let (_, value) = parse_sparse(data, Map.new()) catch {
+            proto.Error { at, .. } => fail problem("bad sparse tensor at byte $at"),
+            _ => ?,
+        }
+        return value
+    }
+    if info.kind is .Dense { return Tensor.decode(data)? }
+    parse_container(data, info.kind, info.dtype, info.key_type) catch {
+        proto.Error { at, .. } => fail problem("bad container at byte $at"),
+        _ => ?,
+    }
+}
+
+/// Pack the nonzero elements in row-major order for a SparseTensorProto.
+pub fn Tensor.encode_sparse(x: Tensor, name: str) -> Vec<u8> fails { Error } {
+    if !(x.kind is .Dense) { fail problem("expected a tensor for sparse encoding") }
+    let offsets: Vec<i64> = []
+    for j in 0..x.len() {
+        let keep = if x.dtype is .String { !x.s[j].is_empty() }
+            else if x.dtype.is_complex() { x.f[j] != 0.0 || x.im[j] != 0.0 }
+            else { truth(x, j) }
+        if keep { offsets.push(j.to_i64()) }
+    }
+    let values = zeros(x.dtype, [offsets.len()])?
+    for j in 0..offsets.len() { copy_at(mut values, j, x, offsets[j].to_u64()) }
+    let indices = Tensor.from_ints(.Int64, [offsets.len()], move offsets)?
+    let w = proto.Writer.new()
+    w.present_bytes(1, values.encode(name))
+    w.present_bytes(2, indices.encode(""))
+    for d in x.dims { w.present_int64(3, d.to_i64()) }
+    proto.Writer.finish(move w)
+}
+
+// Sparse initializers become dense once at load time. Accept both sorted
+// flattened offsets and lexicographically sorted coordinate tuples.
+priv fn parse_sparse(data: [u8], blobs: Map<str, Vec<u8>>) -> (str, Tensor) fails { Error, proto.Error } {
+    let r = reader(data)?
+    let name = ""
+    let values = Tensor {}
+    let ids = Tensor {}
+    let dims: Vec<i64> = []
+    while r.next(data)? is .Some(f) {
+        if f.number() == 1 {
+            let (k, t) = parse_tensor(r.bytes_view(data, f)?, blobs)?
+            name = move k
+            values = move t
+        }
+        if f.number() == 2 {
+            let (_, t) = parse_tensor(r.bytes_view(data, f)?, blobs)?
+            ids = move t
+        }
+        if f.number() == 3 { r.read_repeated_int64(data, f, mut dims)? }
+    }
+    (move name, densify(values, ids, dims)?)
+}
+
+priv fn densify(values: Tensor, ids: Tensor, dims: [i64]) -> Tensor fails { Error } {
+    let shape = dimensions(dims)?
+    let flat = ids.dims.len() == 1
+    if values.dims.len() != 1 || !(ids.dtype is .Int64) ||
+        (!flat && (ids.dims.len() != 2 || ids.dims[1] != shape.len())) || ids.dims[0] != values.len() {
+        fail problem("invalid sparse tensor indices")
+    }
+    let y = zeros(values.dtype, move shape)?
+    let last: i64 = -1
+    for j in 0..values.len() {
+        let pos: i64 = 0
+        if flat { pos = ids.i[j] } else {
+            for k in 0..dims.len() {
+                let v = ids.i[j * dims.len() + k]
+                if v < 0 || v >= dims[k] { fail problem("sparse coordinate out of range") }
+                pos = pos * dims[k] + v
+            }
+        }
+        if pos <= last || pos >= y.len().to_i64() { fail problem("invalid or unordered sparse index") }
+        last = pos
+        copy_at(mut y, pos.to_u64(), values, j)
+    }
+    y
+}

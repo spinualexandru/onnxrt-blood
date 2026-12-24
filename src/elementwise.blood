@@ -93,6 +93,8 @@ priv fn unary(n: Node, x: Tensor) -> Tensor fails { Error } {
 }
 
 priv fn cast_tensor(x: Tensor, dtype: DType) -> Tensor fails { Error } {
+    if dtype.is_complex() || x.dtype.is_complex() { fail problem("complex casts are unsupported") }
+    if dtype is .String || x.dtype is .String { return text_cast(x, dtype)? }
     let y = zeros(dtype, x.dims.clone())?
     for j in 0..x.len() {
         if dtype.is_float() {
@@ -190,6 +192,7 @@ priv fn binary(n: Node, x: Tensor, w: Tensor) -> Tensor fails { Error } {
     for j in 0..y.len() {
         let l = if same_x { j } else { offset(j, y.dims, sx) }
         let r = if same_w { j } else { offset(j, y.dims, sw) }
+        if x.dtype is .String { y.i[j] = bit(x.s[l] == w.s[r]); continue }
         if x.dtype.is_float() {
             let a = x.f[l]
             let b = as_float(w, r)

@@ -40,6 +40,7 @@ priv fn softmax(n: Node, x: Tensor) -> Tensor fails { Error } {
 }
 
 priv fn greater_at(x: Tensor, first: u64, second: u64) -> bool {
+    if x.dtype is .String { return x.s[first] > x.s[second] }
     if x.dtype.is_float() { return x.f[first] > x.f[second] }
     if x.dtype is .UInt64 { return x.i[first].cast_unsigned() > x.i[second].cast_unsigned() }
     x.i[first] > x.i[second]

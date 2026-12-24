@@ -1,0 +1,74 @@
+/// Optimize the immutable inference plan once. Do not rewrite gradient tapes
+/// (they index the original plan), training slots or custom provider nodes.
+namespace onnxrt
+
+priv fn finalize_value(mut y: Tensor) {
+    if y.dtype.is_float() && !(y.dtype is .Double) {
+        for v in mut y.f { v = narrow_float(y.dtype, v) }
+    }
+}
+
+// Limit constant evaluation to deterministic operations with bounded output
+// sizes. Shape/Size can inspect large weights without reading their contents.
+priv fn fold_step(n: Node, initial: Vec<Tensor>, feeds: Set<u64>) -> Option<Tensor> {
+    if n.targets.len() != 1 || n.targets[0] == 0 { return .None }
+    if !(n.kernel is .Shape | .Identity | .Transpose | .Slice | .Reshape | .Cast | .Unary |
+        .Binary | .Gather | .Reduce | .Concat | .Softmax | .Arg | .Clip) { return .None }
+    let size: u64 = 0
+    let args: Vec<view Tensor> = []
+    for id in n.sources {
+        let v = initial[id]
+        if id != 0 && (feeds.contains(id) || v.dtype is .Undefined || !(v.kind is .Dense)) { return .None }
+        size += v.len()
+        if !(n.kernel is .Shape) && size > 65536 { return .None }
+        let input: view Tensor = initial[id]
+        args.push(move input)
+    }
+    if (n.kernel is .Binary | .Gather) && args[0].len() * args[1].len() > 65536 { return .None }
+    while args.len() < 10 {
+        let omitted: view Tensor = initial[0]
+        args.push(move omitted)
+    }
+    let streams = Streams {}
+    // Failures must remain conditional on fetching the corresponding branch.
+    let values = provide { Cpu, NoTrace, Serial } {
+        dispatch(n, args, mut streams) catch { Error { .. } => return .None }
+    }
+    if values.len() != 1 { return .None }
+    let y = values.pop() ?? Tensor {}
+    finalize_value(mut y)
+    .Some(move y)
+}
+
+priv fn simplify_plan(mut s: InferenceSession, outputs: Set<u64>) {
+    for step in s.steps {
+        if step.kernel is .Gradient | .Optimizer | .Custom { return }
+    }
+    let inputs: Set<u64> = []
+    for info in s.inputs { inputs.insert(s.slots.get(info.name) ?? 0) }
+    let active = Vec.filled(s.steps.len(), true)
+    for k in 0..s.steps.len() {
+        let step = s.steps[k]
+        if fold_step(step, s.initial, inputs) is .Some(v) {
+            active[k] = false
+            s.initial[step.targets[0]] = move v
+        }
+    }
+    let live = outputs.clone()
+    let k = s.steps.len()
+    while k > 0 {
+        k -= 1
+        if !active[k] { continue }
+        let step = s.steps[k]
+        active[k] = for id in step.targets { if id != 0 && live.contains(id) { break true } } else { false }
+        if active[k] { for id in step.sources { live.insert(id) } }
+    }
+    let kept: Vec<Node> = []
+    for j in 0..active.len() {
+        if active[j] { kept.push(s.steps.replace(j, Node {}) ?? Node {}) }
+    }
+    s.steps = move kept
+    for j in 1..s.initial.len() {
+        if !live.contains(j) && !inputs.contains(j) { s.initial[j] = Tensor {} }
+    }
+}

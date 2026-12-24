@@ -1,0 +1,247 @@
+/// Read the FlatBuffers inference model described by Microsoft ONNX
+/// Runtime's onnxruntime/core/flatbuffers/schema/ort.fbs. Table positions
+/// are absolute offsets. Zero represents a field absent from its vtable.
+namespace onnxrt
+
+priv fn fb_check(d: [u8], p: u64, n: u64) fails { Error } {
+    if p > d.len() || n > d.len() - p { fail problem("truncated ORT file at byte $p") }
+}
+
+priv fn fb_offset(d: [u8], p: u64) -> u64 fails { Error } {
+    fb_check(d, p, 4)?
+    let rel = std.bytes.load_u32_le(d, p).to_u64()
+    if rel < 4 { fail problem("invalid ORT relative offset") }
+    fb_check(d, p + rel, 4)?
+    p + rel
+}
+
+priv fn fb_field(d: [u8], table: u64, index: u64, size: u64) -> u64 fails { Error } {
+    if table == 0 { fail problem("missing ORT table") }
+    fb_check(d, table, 4)?
+    let pos = table.to_i64() - std.bytes.load_i32_le(d, table).to_i64()
+    if pos < 8 { fail problem("invalid ORT vtable position") }
+    let v = pos.to_u64()
+    fb_check(d, v, 4)?
+    let len = std.bytes.load_u16_le(d, v).to_u64()
+    let width = std.bytes.load_u16_le(d, v + 2).to_u64()
+    if len < 4 || width < 4 { fail problem("invalid ORT vtable size") }
+    fb_check(d, v, len)?
+    fb_check(d, table, width)?
+    if 6 + 2 * index > len { return 0 }
+    let off = std.bytes.load_u16_le(d, v + 4 + 2 * index).to_u64()
+    if off == 0 { return 0 }
+    if off < 4 || off + size > width { fail problem("invalid ORT field offset") }
+    table + off
+}
+
+priv fn fb_ref(d: [u8], table: u64, index: u64) -> u64 fails { Error } {
+    let pos = fb_field(d, table, index, 4)?
+    if pos == 0 { 0 } else { fb_offset(d, pos)? }
+}
+
+priv fn fb_int(d: [u8], table: u64, index: u64, size: u64) -> i64 fails { Error } {
+    let pos = fb_field(d, table, index, size)?
+    if pos == 0 { return 0 }
+    if size == 1 { return d[pos].to_i64() }
+    if size == 4 { return std.bytes.load_i32_le(d, pos).to_i64() }
+    std.bytes.load_i64_le(d, pos)
+}
+
+priv fn fb_string(d: [u8], p: u64) -> str fails { Error } {
+    if p == 0 { return "" }
+    let end = p + 4 + std.bytes.load_u32_le(d, p).to_u64()
+    fb_check(d, end, 1)?
+    if d[end] != 0 { fail problem("unterminated ORT string") }
+    std.bytes.to_str(d[p + 4..end]) catch { std.Malformed { .. } => fail problem("invalid UTF-8 in ORT file") }
+}
+
+priv fn fb_text(d: [u8], table: u64, index: u64) -> str fails { Error } {
+    fb_string(d, fb_ref(d, table, index)?)?
+}
+
+priv fn fb_vector(d: [u8], table: u64, index: u64, width: u64) -> (u64, u64) fails { Error } {
+    let pos = fb_ref(d, table, index)?
+    if pos == 0 { return (0, 0) }
+    let n = std.bytes.load_u32_le(d, pos).to_u64()
+    fb_check(d, pos + 4, n * width)?
+    (pos + 4, n)
+}
+
+priv fn fb_refs(d: [u8], table: u64, index: u64) -> Vec<u64> fails { Error } {
+    let (p, len) = fb_vector(d, table, index, 4)?
+    if len > MAX_ELEMENTS { fail problem("too many ORT references") }
+    [fb_offset(d, p + 4 * j)? for j in 0..len]
+}
+
+priv fn fb_ints(d: [u8], table: u64, index: u64) -> Vec<i64> fails { Error } {
+    let (p, len) = fb_vector(d, table, index, 8)?
+    [std.bytes.load_i64_le(d, p + 8 * j) for j in 0..len]
+}
+
+priv fn fb_strings(d: [u8], table: u64, index: u64) -> Vec<str> fails { Error } {
+    [fb_string(d, p)? for p in fb_refs(d, table, index)?]
+}
+
+priv fn ort_tensor(d: [u8], t: u64) -> Tensor fails { Error } {
+    let shape = dimensions(fb_ints(d, t, 2)?)?
+    let dtype = DType.from_code(fb_int(d, t, 3, 4)?)?
+    if dtype is .String { return Tensor.from_strings(move shape, fb_strings(d, t, 5)?)? }
+    let external = fb_field(d, t, 6, 8)?
+    if external != 0 && std.bytes.load_i64_le(d, external) >= 0 { fail problem("external ORT tensor data is unsupported") }
+    let (p, len) = fb_vector(d, t, 4, 1)?
+    from_raw(dtype, move shape, d[p..p + len])?
+}
+
+priv fn ort_type(d: [u8], t: u64, mut info: ValueInfo, depth: u64) fails { Error } {
+    if depth > 3 { fail problem("ORT type nested too deeply") }
+    let tag = fb_int(d, t, 1, 1)?
+    let body = fb_ref(d, t, 2)?
+    if tag == 2 || tag == 3 {
+        if tag == 3 { info.key_type = DType.from_code(fb_int(d, body, 0, 4)?)? }
+        ort_type(d, fb_ref(d, body, if tag == 3 { 1 } else { 0 })?, mut info, depth + 1)?
+        info.kind = match info.kind {
+            .Dense if tag == 3 => .MapValue,
+            .Dense => .Sequence,
+            .MapValue if tag == 2 => .MapSequence,
+            _ => fail problem("unsupported ORT container type"),
+        }
+        return
+    }
+    if tag != 1 { fail problem("unsupported ORT value type") }
+    info.dtype = DType.from_code(fb_int(d, body, 0, 4)?)?
+    let shape = fb_ref(d, body, 1)?
+    if shape == 0 { return }
+    info.known_rank = true
+    for dim in fb_refs(d, shape, 0)? {
+        let v = fb_ref(d, dim, 0)?
+        let kind = if v == 0 { 0 } else { fb_int(d, v, 0, 1)? }
+        info.dims.push(if kind == 1 { fb_int(d, v, 1, 8)? } else { -1 })
+        info.symbols.push(if kind == 2 { fb_text(d, v, 2)? } else { "" })
+    }
+}
+
+priv fn ort_attr(d: [u8], t: u64, depth: u64) -> Attribute fails { Error } {
+    let a = Attribute { name: fb_text(d, t, 0)? }
+    match fb_int(d, t, 2, 4)? {
+        1 => {
+            let p = fb_field(d, t, 3, 4)?
+            if p != 0 { a.float_value = std.f32.from_bits(std.bytes.load_u32_le(d, p)).to_f64() }
+        },
+        2 => a.int_value = fb_int(d, t, 4, 8)?,
+        3 => a.text = fb_text(d, t, 5)?,
+        4 => a.tensor = ort_tensor(d, fb_ref(d, t, 6)?)?,
+        5 => a.nested.push(ort_graph(d, fb_ref(d, t, 7)?, depth + 1)?),
+        6 => {
+            let (p, len) = fb_vector(d, t, 8, 4)?
+            a.floats = [std.f32.from_bits(std.bytes.load_u32_le(d, p + j * 4)) for j in 0..len]
+        },
+        7 => a.ints = fb_ints(d, t, 9)?,
+        8 => a.strings = fb_strings(d, t, 10)?,
+        _ => fail problem("unsupported ORT attribute '${a.name}'"),
+    }
+    a
+}
+
+// ORT serializes nodes by internal index. A fused node can have a higher
+// index than its consumers. Include implicit subgraph inputs in this sort.
+priv fn ort_order(mut nodes: Vec<Node>, deps: Vec<Vec<str>>) -> Vec<Node> fails { Error } {
+    let producer: Map<str, u64> = Map.new()
+    for j in 0..nodes.len() {
+        for name in nodes[j].outputs { if !name.is_empty() { producer.insert(name.clone(), j) } }
+    }
+    let followers = Vec.filled(nodes.len(), Vec.new<u64>())
+    let pending = Vec.filled<u64>(nodes.len(), 0)
+    let ready: Vec<u64> = []
+    for j in 0..nodes.len() {
+        for key in deps[j] {
+            if producer.lookup(key) is .Some(k) {
+                followers[k].push(j)
+                pending[j] += 1
+            }
+        }
+        if pending[j] == 0 { ready.push(j) }
+    }
+    let sorted: Vec<Node> = []
+    while sorted.len() < ready.len() {
+        let j = ready[sorted.len()]
+        sorted.push(nodes.replace(j, Node {}) ?? Node {})
+        for k in followers[j] {
+            pending[k] -= 1
+            if pending[k] == 0 { ready.push(k) }
+        }
+    }
+    if sorted.len() != nodes.len() { fail problem("cycle in ORT graph") }
+    sorted
+}
+
+priv fn ort_graph(d: [u8], t: u64, depth: u64) -> Graph fails { Error } {
+    if depth > 12 { fail problem("ORT subgraph depth limit exceeded") }
+    let g = Graph { name: "ORT" }
+    for p in fb_refs(d, t, 0)? { g.weights.push((fb_text(d, p, 0)?, ort_tensor(d, p)?)) }
+    for p in fb_refs(d, t, 7)? {
+        let v = fb_ref(d, p, 0)?
+        let indices = ort_tensor(d, fb_ref(d, p, 1)?)?
+        // The ORT serializer compacts flattened indices to the smallest
+        // fitting integer type. ONNX SparseTensorProto itself requires i64.
+        if indices.dtype is .Int8 | .Int16 | .Int32 | .UInt8 | .UInt16 | .UInt32 { indices.dtype = .Int64 }
+        let weights = densify(ort_tensor(d, v)?, indices, fb_ints(d, p, 2)?)?
+        g.weights.push((fb_text(d, v, 0)?, move weights))
+    }
+    let args: Map<str, u64> = Map.new()
+    for p in fb_refs(d, t, 1)? { args.insert(fb_text(d, p, 0)?, p) }
+    for slot in 5..7 {
+        for name in fb_strings(d, t, slot)? {
+            let .Some(p) = args.lookup(name) else { fail problem("unknown ORT value '$name'") }
+            let info = ValueInfo { name: name.clone() }
+            ort_type(d, fb_ref(d, p, 2)?, mut info, 0)?
+            if slot == 5 { g.inputs.push(move info) } else { g.outputs.push(move info) }
+        }
+    }
+    if g.outputs.is_empty() { fail problem("ORT graph has no outputs") }
+    let deps: Vec<Vec<str>> = []
+    let nodes: Vec<Node> = []
+    for p in fb_refs(d, t, 2)? {
+        let n = Node { name: fb_text(d, p, 0)?, op: fb_text(d, p, 5)?, inputs: fb_strings(d, p, 8)?, outputs: fb_strings(d, p, 9)? }
+        let domain = fb_text(d, p, 2)?
+        if !domain.is_empty() && domain != "ai.onnx" {
+            n.op = "$domain.${n.op}"
+            n.domain = move domain
+        }
+        for u in fb_refs(d, p, 10)? { n.attrs.push(ort_attr(d, u, depth)?) }
+        let keys = n.inputs.clone()
+        for key in fb_strings(d, p, 12)? { keys.push(key.clone()) }
+        deps.push(move keys)
+        nodes.push(move n)
+    }
+    g.nodes = ort_order(mut nodes, deps)?
+    g
+}
+
+priv fn ort_model(d: [u8]) -> (Graph, i64, i64, Catalog) fails { Error } {
+    let root = fb_offset(d, 0)?
+    let format = fb_text(d, root, 0)?
+    if format != "6" && format != "5" && format != "4" { fail problem("unsupported ORT format version '$format'") }
+    let model = fb_ref(d, root, 1)?
+    let ir = fb_int(d, model, 0, 8)?
+    if ir < 3 || ir > 13 { fail problem("unsupported ORT model IR $ir") }
+    let catalog = Catalog {}
+    for entry in fb_refs(d, model, 1)? {
+        let domain = fb_text(d, entry, 0)?
+        if domain == "ai.onnx" { domain = "" }
+        let version = fb_int(d, entry, 1, 8)?
+        if version < 1 { fail problem("invalid ORT opset") }
+        catalog.versions.insert(domain, version)
+    }
+    let version = catalog.versions.get("") ?? 0
+    if version != 0 && (version < 6 || version > 25) { fail problem("unsupported ORT opset $version") }
+    let g = ort_graph(d, fb_ref(d, model, 7)?, 0)?
+    g.metadata = ModelMetadata {
+        producer: fb_text(d, model, 2)?, producer_version: fb_text(d, model, 3)?,
+        domain: fb_text(d, model, 4)?, version: fb_int(d, model, 5, 8)?,
+        description: fb_text(d, model, 6)?, graph_description: fb_text(d, model, 8)?,
+    }
+    for p in fb_refs(d, model, 9)? {
+        g.metadata.properties.insert(fb_text(d, p, 0)?, fb_text(d, p, 1)?)
+    }
+    (move g, version, ir, catalog)
+}

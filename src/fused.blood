@@ -2,8 +2,8 @@
 /// ordinary tensor kernels so fused and unfused operators share shape checks.
 namespace onnxrt
 
-priv fn fused_linear(n: Node, a: Vec<view Tensor>) -> Tensor fails { Error } {
-    let conv = n.op == "com.microsoft.FusedConv"
+priv fn fused_linear(n: Node, a: Vec<view Tensor>) -> Tensor needs { CpuSchedule } fails { Error } {
+    let conv = n.op == "com.microsoft.FusedConv" || n.op == "com.microsoft.nchwc.Conv"
     let y = if conv { convolution(n, a)? } else { matrix(n, a)? }
     if conv && present(n, 3) {
         same_type(y, a[3])?
@@ -66,7 +66,7 @@ priv fn skip_norm(n: Node, a: Vec<view Tensor>) -> Vec<Tensor> fails { Error } {
 }
 
 // Scalar activation quantization and scalar or per-column weight parameters.
-priv fn byte_matmul(x: Tensor, w: Tensor, xs: Tensor, ws: Tensor, xz: Tensor, wz: Tensor, bias: Tensor) -> Tensor fails { Error } {
+priv fn byte_matmul(threads: u64, x: Tensor, w: Tensor, xs: Tensor, ws: Tensor, xz: Tensor, wz: Tensor, bias: Tensor) -> Tensor needs { CpuSchedule } fails { Error } {
     let scale = scalar_scale(xs)?
     check_scale(ws)?
     same_type(xs, ws)?
@@ -84,7 +84,7 @@ priv fn byte_matmul(x: Tensor, w: Tensor, xs: Tensor, ws: Tensor, xz: Tensor, wz
     let r: view Tensor = right
     inputs.push(move l)
     inputs.push(move r)
-    let y = matrix(Node { op: "MatMul" }, inputs)?
+    let y = matrix(Node { op: "MatMul", threads }, inputs)?
     y.dtype = xs.dtype
     for j in 0..y.len() {
         let col = j % cols
@@ -94,10 +94,10 @@ priv fn byte_matmul(x: Tensor, w: Tensor, xs: Tensor, ws: Tensor, xz: Tensor, wz
     y
 }
 
-priv fn fused_quantized(n: Node, a: Vec<view Tensor>) -> Tensor fails { Error } {
+priv fn fused_quantized(n: Node, a: Vec<view Tensor>) -> Tensor needs { CpuSchedule } fails { Error } {
     if n.op == "com.microsoft.DynamicQuantizeMatMul" {
         let q = dynamic_quantize(a[0])?
-        return byte_matmul(q[0], a[1], q[1], a[2], q[2], a[3], a[4])?
+        return byte_matmul(n.threads, q[0], a[1], q[1], a[2], q[2], a[3], a[4])?
     }
-    byte_matmul(a[0], a[1], a[2], a[3], a[4], a[5], a[6])?
+    byte_matmul(n.threads, a[0], a[1], a[2], a[3], a[4], a[5], a[6])?
 }

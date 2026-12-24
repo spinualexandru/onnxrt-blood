@@ -1,0 +1,130 @@
+namespace onnxrt
+
+priv const MAX_SEQUENCE: u64 = 1_000_000
+
+priv fn container_op(n: Node, a: Vec<view Tensor>, mut streams: Streams) -> Vec<Tensor> needs { ExecutionProvider, TraceClock, CpuSchedule } fails { Error } {
+    let x = a[0]
+    if n.op == "OptionalHasElement" {
+        let has = present(n, 0) && (!(x.kind is .Optional | .OptionalSequence) || !x.items.is_empty())
+        return [Tensor.from_ints(.Bool, [], [bit(has)])?]
+    }
+    if n.op == "OptionalGetElement" {
+        if !(x.kind is .Optional | .OptionalSequence) { return [x.to_owned()] }
+        if x.items.is_empty() { fail problem("empty optional value") }
+        return [x.items[0].clone()]
+    }
+    if n.op == "Optional" {
+        if present(n, 0) { return [Tensor.optional(x.to_owned())?] }
+        let .Some(t) = attr(n, "type") else { fail problem("missing empty optional type") }
+        if t.spec.dtype is .Undefined || !(t.spec.kind is .Dense | .Sequence) { fail problem("invalid optional type") }
+        return [Tensor.empty_optional(t.spec.dtype, t.spec.kind is .Sequence)]
+    }
+    if n.op == "SequenceEmpty" { return [Tensor.sequence(DType.from_code(int_attr(n, "dtype", 1))?, [])?] }
+    if n.op == "SequenceConstruct" {
+        if n.sources.len() > MAX_SEQUENCE { fail problem("sequence limit exceeded") }
+        return [Tensor.sequence(x.dtype, [a[j].to_owned() for j in 0..n.sources.len()])?]
+    }
+    if n.op == "SplitToSequence" { return [split_sequence(n, a)?] }
+    if !(x.kind is .Sequence) { fail problem("expected a sequence of tensors") }
+    let size = x.items.len()
+    if n.op == "SequenceMap" { return map_sequence(n, a, size, mut streams)? }
+    if n.op == "SequenceLength" { return [Tensor.from_ints(.Int64, [], [size.to_i64()])?] }
+    if n.op == "ConcatFromSequence" { return [join_sequence(n, x)?] }
+    if n.op == "SequenceAt" { return [x.items[index_at(scalar_int(a[1])?, size)?].clone()] }
+    let insert = n.op == "SequenceInsert"
+    let slot: u64 = if insert { 2 } else { 1 }
+    if !insert && size == 0 { fail problem("cannot erase from an empty sequence") }
+    if insert && size >= MAX_SEQUENCE { fail problem("sequence limit exceeded") }
+    let idx = if present(n, slot) { scalar_int(a[slot])? } else if insert { size.to_i64() } else { -1 }
+    let pos = if insert && idx == size.to_i64() { size } else { index_at(idx, size)? }
+    let result: Vec<Tensor> = []
+    for j in 0..pos { result.push(x.items[j].clone()) }
+    if insert { result.push(a[1].to_owned()) }
+    let start = if insert { pos } else { pos + 1 }
+    for j in start..size { result.push(x.items[j].clone()) }
+    [Tensor.sequence(x.dtype, move result)?]
+}
+
+priv fn split_sequence(n: Node, a: Vec<view Tensor>) -> Tensor fails { Error } {
+    let x = a[0]
+    if !(x.kind is .Dense) { fail problem("expected a tensor") }
+    let axis = axis_index(int_attr(n, "axis", 0), x.dims.len())?
+    let width = x.dims[axis]
+    let parts: Vec<i64> = []
+    if present(n, 1) && a[1].dims.len() == 1 {
+        require_indices(a[1])?
+        if a[1].len() > MAX_SEQUENCE { fail problem("too many splits") }
+        parts = a[1].i.clone()
+    } else {
+        let part = if present(n, 1) { scalar_int(a[1])? } else { 1 }
+        if part < 1 { fail problem("expected a positive split size") }
+        let amount = part.to_u64()
+        if (width + amount - 1) / amount > MAX_SEQUENCE { fail problem("too many splits") }
+        let left = width
+        while left > 0 {
+            let size = std.num.min(left, amount)
+            parts.push(size.to_i64())
+            left -= size
+        }
+    }
+    let slices = split_parts(x, axis, parts)?
+    if !present(n, 1) && int_attr(n, "keepdims", 1) == 0 {
+        for v in mut slices { v.dims = [x.dims[j] for j in 0..x.dims.len() if j != axis] }
+    }
+    Tensor.sequence(x.dtype, move slices)?
+}
+
+priv fn join_sequence(n: Node, x: Tensor) -> Tensor fails { Error } {
+    if x.items.is_empty() { fail problem("cannot concatenate an empty sequence") }
+    let expand_axis = int_attr(n, "new_axis", 0) != 0
+    let rank = x.items[0].dims.len() + (if expand_axis { 1 } else { 0 })
+    let axis = axis_index(int_attr(n, "axis", 0), rank)?
+    let shape = x.items[0].dims.clone()
+    let width: u64 = 0
+    for v in x.items {
+        if v.dims.len() != shape.len() { fail problem("sequence element ranks differ") }
+        for j in 0..shape.len() {
+            if (expand_axis || j != axis) && v.dims[j] != shape[j] { fail problem("sequence dimensions differ") }
+        }
+        width += if expand_axis { 1 } else { v.dims[axis] }
+    }
+    let outer = product(shape.view_of()[0..axis])
+    if expand_axis {
+        shape = [if j < axis { shape[j] } else if j == axis { width } else { shape[j - 1] } for j in 0..rank]
+    } else { shape[axis] = width }
+    let y = zeros(x.dtype, move shape)?
+    let dst: u64 = 0
+    for row in 0..outer {
+        for v in x.items {
+            let len = v.len() / outer
+            for k in 0..len { copy_at(mut y, dst, v, row * len + k); dst += 1 }
+        }
+    }
+    y
+}
+
+priv fn map_sequence(n: Node, a: Vec<view Tensor>, size: u64, mut streams: Streams) -> Vec<Tensor> needs { ExecutionProvider, TraceClock, CpuSchedule } fails { Error } {
+    let body = n.bodies[0]
+    if body.inputs.len() != n.inputs.len() || body.outputs.len() != n.outputs.len() { fail problem("body signature mismatch") }
+    for j in 0..n.inputs.len() {
+        if a[j].kind is .Sequence && a[j].items.len() != size { fail problem("unequal sequence lengths") }
+    }
+    let out: Vec<Tensor> = [Tensor { kind: .Sequence, dtype: info.dtype } for info in body.outputs]
+    for k in 0..size {
+        let args: Vec<Tensor> = []
+        for j in 0..n.inputs.len() {
+            if a[j].kind is .Sequence { args.push(a[j].items[k].clone()) }
+            else { args.push(a[j].to_owned()) }
+        }
+        let values = invoke(n, a, body, move args, mut streams)?
+        let j: u64 = 0
+        for v in move values {
+            if !(v.kind is .Dense) { fail problem("SequenceMap body must return tensors") }
+            if out[j].dtype is .Undefined { out[j].dtype = v.dtype }
+            if out[j].dtype != v.dtype { fail problem("SequenceMap result type changed") }
+            out[j].items.push(move v)
+            j += 1
+        }
+    }
+    out
+}

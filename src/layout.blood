@@ -69,11 +69,11 @@ priv fn offset(linear: u64, shape: [u64], steps: [u64]) -> u64 {
 }
 
 priv fn require_float(x: Tensor) fails { Error } {
-    if !x.dtype.is_float() { fail problem("expected floating point data, got ${x.dtype}") }
+    if !(x.kind is .Dense) || !x.dtype.is_float() { fail problem("expected floating point data, got ${x.dtype}") }
 }
 
 priv fn require_indices(x: Tensor) fails { Error } {
-    if !(x.dtype is .Int32 | .Int64) { fail problem("expected int32 or int64 indices") }
+    if !(x.kind is .Dense) || !(x.dtype is .Int32 | .Int64) { fail problem("expected int32 or int64 indices") }
 }
 
 priv fn same_type(x: Tensor, y: Tensor) fails { Error } {

@@ -1,0 +1,240 @@
+/// Single-tile, single quality layer, reversible JPEG 2000 Part 1.
+namespace onnxrt
+
+priv struct J2Header {
+    w: u64 = 0
+    h: u64 = 0
+    colors: u64 = 0
+    transform: bool = false
+    levels: u64 = 0
+    bw: u64 = 0
+    bh: u64 = 0
+    precision: Vec<u64> = []
+}
+
+@derive(Copy)
+priv struct J2Bits {
+    at: u64
+    left: u64 = 0
+}
+
+priv fn j2_read(d: [u8], mut bits: J2Bits, n: u64) -> u64 fails { Error } {
+    let v: u64 = 0
+    for _ in 0..n {
+        if bits.left == 0 {
+            if bits.at >= d.len() { fail problem("truncated JPEG 2000 packet header") }
+            bits.left = if bits.at > 0 && d[bits.at - 1] == 255 { 7 } else { 8 }
+            bits.at += 1
+        }
+        bits.left -= 1
+        v = (v << 1) | ((d[bits.at - 1].to_u64() >> bits.left) & 1)
+    }
+    v
+}
+
+priv fn j2_passes(d: [u8], mut bits: J2Bits) -> u64 fails { Error } {
+    if j2_read(d, mut bits, 1)? == 0 { return 1 }
+    if j2_read(d, mut bits, 1)? == 0 { return 2 }
+    let a = j2_read(d, mut bits, 2)?
+    if a < 3 { return 3 + a }
+    let b = j2_read(d, mut bits, 5)?
+    if b < 31 { return 6 + b }
+    37 + j2_read(d, mut bits, 7)?
+}
+
+// In a single layer, inclusion only needs threshold one. For the zero
+// planes tree, read a node's complete unary suffix the first time it is
+// visited and share that lower bound among its children.
+priv fn j2_tag(d: [u8], mut bits: J2Bits, mut tree: Vec<u64>, base: u64, w: u64, h: u64, x: u64, y: u64, limit: u64) -> u64 fails { Error } {
+    let idx = base + y * w + x
+    if tree[idx] != std.u64.MAX { return tree[idx] }
+    let v: u64 = 0
+    if w > 1 || h > 1 {
+        v = j2_tag(d, mut bits, mut tree, base + w * h, (w + 1) / 2, (h + 1) / 2, x / 2, y / 2, limit)?
+    }
+    while v < limit && j2_read(d, mut bits, 1)? == 0 { v += 1 }
+    tree[idx] = v
+    v
+}
+
+priv fn j2_packet(d: [u8], start: u64, hdr: J2Header, level: u64, w: u64, h: u64, mut dst: Vec<i64>) -> u64 fails { Error } {
+    let bits = J2Bits { at: start }
+    if j2_read(d, mut bits, 1)? == 0 { return bits.at }
+    let blocks: Vec<J2Block> = []
+    let lw = (w + 1) / 2
+    let lh = (h + 1) / 2
+    let first: u64 = if level == 0 { 0 } else { 1 }
+    let end: u64 = if level == 0 { 1 } else { 4 }
+    for band in first..end {
+        let sw = if band == 0 { w } else if band & 1 != 0 { w / 2 } else { lw }
+        let sh = if band == 0 { h } else if band & 2 != 0 { h / 2 } else { lh }
+        if sw == 0 || sh == 0 { continue }
+        let origin = (if band & 1 != 0 { lw } else { 0 }) + (if band & 2 != 0 { lh * hdr.w } else { 0 })
+        let nx = (sw + hdr.bw - 1) / hdr.bw
+        let ny = (sh + hdr.bh - 1) / hdr.bh
+        let size = 3 * nx * ny + 16
+        let included = Vec.filled(size, std.u64.MAX)
+        let zeroes = Vec.filled(size, std.u64.MAX)
+        let precision = hdr.precision[if level == 0 { 0 } else { 3 * (level - 1) + band }]
+        for y in 0..ny {
+            for x in 0..nx {
+                if j2_tag(d, mut bits, mut included, 0, nx, ny, x, y, 1)? != 0 { continue }
+                let skip = j2_tag(d, mut bits, mut zeroes, 0, nx, ny, x, y, precision)?
+                if skip >= precision { fail problem("invalid zero bit plane count") }
+                let passes = j2_passes(d, mut bits)?
+                let n: u64 = 3
+                while j2_read(d, mut bits, 1)? != 0 {
+                    n += 1
+                    if n > 24 { fail problem("oversize JPEG 2000 code block") }
+                }
+                let p = passes
+                while p > 1 { p >>= 1; n += 1 }
+                let len = j2_read(d, mut bits, n)?
+                let bw = std.num.min(hdr.bw, sw - x * hdr.bw)
+                let bh = std.num.min(hdr.bh, sh - y * hdr.bh)
+                blocks.push(J2Block { band, passes, len, planes: precision - skip,
+                    w: bw, h: bh, start: origin + y * hdr.bh * hdr.w + x * hdr.bw })
+            }
+        }
+    }
+    let at = bits.at
+    if d[at - 1] == 255 { at += 1 }
+    for b in blocks {
+        if at + b.len > d.len() { fail problem("truncated JPEG 2000 block") }
+        j2_coefficients(d[at..at + b.len], b, hdr.w, mut dst)?
+        at += b.len
+    }
+    at
+}
+
+// Inverse 5/3 lifting with whole-sample symmetric extension.
+priv fn j2_lift(mut v: Vec<i64>, pos: u64, step: u64, n: u64, mut tmp: Vec<i64>) {
+    if n < 2 { return }
+    let m = (n + 1) / 2
+    for j in 0..n / 2 { tmp[2 * j + 1] = v[pos + (m + j) * step] }
+    for j in 0..m {
+        let before = if j == 0 { 1 } else { 2 * j - 1 }
+        let after = if 2 * j + 1 >= n { before } else { 2 * j + 1 }
+        tmp[2 * j] = v[pos + j * step] - ((tmp[before] + tmp[after] + 2) >> 2)
+    }
+    for j in 0..n / 2 {
+        let after = if 2 * j + 2 < n { 2 * j + 2 } else { 2 * j }
+        tmp[2 * j + 1] += (tmp[2 * j] + tmp[after]) >> 1
+    }
+    for j in 0..n { v[pos + j * step] = tmp[j] }
+}
+
+priv fn j2_tiles(d: [u8], hdr: J2Header) -> image.Image fails { Error } {
+    let size = hdr.w * hdr.h
+    let samples = Vec.filled(hdr.colors, Vec.filled<i64>(size, 0))
+    let tmp = Vec.filled<i64>(std.num.max(hdr.w, hdr.h), 0)
+    let pos: u64 = 0
+    for level in 0..hdr.levels + 1 {
+        let scale: u64 = 1 << (hdr.levels - level)
+        let w = (hdr.w + scale - 1) / scale
+        let h = (hdr.h + scale - 1) / scale
+        for c in 0..hdr.colors {
+            pos = j2_packet(d, pos, hdr, level, w, h, mut samples[c])?
+            if level == 0 { continue }
+            for y in 0..h { j2_lift(mut samples[c], y * hdr.w, 1, w, mut tmp) }
+            for x in 0..w { j2_lift(mut samples[c], x, hdr.w, h, mut tmp) }
+        }
+    }
+    if pos != d.len() { fail problem("extra JPEG 2000 packet data") }
+    let pixels = Vec.filled<u8>(size * 4, 255)
+    for j in 0..size {
+        let r = samples[0][j]
+        let g = if hdr.colors == 3 { samples[1][j] } else { r }
+        let b = if hdr.colors == 3 { samples[2][j] } else { r }
+        if hdr.transform {
+            let green = r - ((g + b) >> 2)
+            r = green + b
+            b = green + g
+            g = green
+        }
+        pixels[4 * j] = std.num.min(255, std.num.max(0, r + 128)).to_u8()
+        pixels[4 * j + 1] = std.num.min(255, std.num.max(0, g + 128)).to_u8()
+        pixels[4 * j + 2] = std.num.min(255, std.num.max(0, b + 128)).to_u8()
+    }
+    image.Image { w: hdr.w.to_u32(), h: hdr.h.to_u32(), pixels }
+}
+
+priv fn j2_stream(d: [u8]) -> image.Image fails { Error } {
+    if d.len() < 4 || std.bytes.load_u16_be(d, 0) != 0xff4f { fail problem("missing JPEG 2000 signature") }
+    let h = J2Header {}
+    let pos: u64 = 2
+    let end = d.len() - 2
+    let tile = false
+    while pos + 4 <= d.len() {
+        let tag = std.bytes.load_u16_be(d, pos)
+        if tag == 0xff93 {
+            if !tile || h.w == 0 || h.h == 0 || h.bw == 0 || h.precision.len() != h.levels * 3 + 1 ||
+                pos + 2 > end || end + 2 > d.len() || std.bytes.load_u16_be(d, end) != 0xffd9 ||
+                (h.transform && h.colors != 3) { fail problem("invalid JPEG 2000 tile") }
+            return j2_tiles(d[pos + 2..end], h)?
+        }
+        let len = std.bytes.load_u16_be(d, pos + 2).to_u64()
+        if len < 2 || pos + len + 2 > d.len() { fail problem("invalid JPEG 2000 marker length") }
+        let seg = d[pos + 4..pos + 2 + len]
+        match tag {
+            0xff51 => {
+                if seg.len() < 36 { fail problem("missing JPEG 2000 dimensions") }
+                h.w = std.bytes.load_u32_be(seg, 2).to_u64()
+                h.h = std.bytes.load_u32_be(seg, 6).to_u64()
+                h.colors = std.bytes.load_u16_be(seg, 34).to_u64()
+                if (h.colors != 1 && h.colors != 3) || seg.len() != 36 + h.colors * 3 ||
+                    h.w > 32768 || h.h > 32768 || h.w * h.h > MAX_ELEMENTS / 4 ||
+                    std.bytes.load_u64_be(seg, 10) != 0 || std.bytes.load_u64_be(seg, 26) != 0 ||
+                    std.bytes.load_u32_be(seg, 18).to_u64() < h.w || std.bytes.load_u32_be(seg, 22).to_u64() < h.h {
+                    fail problem("expected a single JPEG 2000 tile")
+                }
+                for j in 0..h.colors {
+                    let p = 36 + 3 * j
+                    if seg[p] != 7 || seg[p + 1] != 1 || seg[p + 2] != 1 { fail problem("expected 8-bit JPEG 2000 samples") }
+                }
+            },
+            0xff52 => {
+                if seg.len() != 10 || seg[0] != 0 || seg[1] != 0 || seg[2] != 0 || seg[3] != 1 ||
+                    seg[4] > 1 || seg[5] > 16 || seg[6].to_u64() + seg[7].to_u64() > 8 || seg[8] != 0 || seg[9] != 1 {
+                    fail problem("expected a single reversible JPEG 2000 layer")
+                }
+                h.transform = seg[4] == 1
+                h.levels = seg[5].to_u64()
+                h.bw = 4 << seg[6].to_u64()
+                h.bh = 4 << seg[7].to_u64()
+            },
+            0xff5c => {
+                if seg.is_empty() || seg[0] & 31 != 0 { fail problem("unsupported JPEG 2000 quantization") }
+                let guard = seg[0].to_u64() >> 5
+                for j in 1..seg.len() {
+                    let precision = guard + (seg[j].to_u64() >> 3)
+                    if precision < 2 || precision > 21 { fail problem("unsupported JPEG 2000 precision") }
+                    h.precision.push(precision - 1)
+                }
+            },
+            0xff90 => {
+                if seg.len() != 8 || seg[6] != 0 || seg[7] > 1 { fail problem("unsupported JPEG 2000 tile parts") }
+                let size = std.bytes.load_u32_be(seg, 2).to_u64()
+                if size != 0 { end = pos + size }
+                tile = true
+            },
+            0xff64 | 0xff55 | 0xff58 => (),
+            _ => fail problem("unsupported JPEG 2000 marker"),
+        }
+        pos += 2 + len
+    }
+    fail problem("missing JPEG 2000 tile")
+}
+
+priv fn jp2_decode(d: [u8]) -> image.Image fails { Error } {
+    if d[0] == 255 { return j2_stream(d)? }
+    let p: u64 = 0
+    while p + 8 <= d.len() {
+        let n = std.bytes.load_u32_be(d, p).to_u64()
+        if n == 0 { n = d.len() - p }
+        if n < 8 || n > d.len() - p { fail problem("invalid JP2 box") }
+        if std.bytes.load_u32_be(d, p + 4) == 0x6a703263 { return j2_stream(d[p + 8..p + n])? }
+        p += n
+    }
+    fail problem("missing JP2 codestream")
+}

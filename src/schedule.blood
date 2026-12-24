@@ -1,0 +1,46 @@
+/// Keep the in-memory run API free of host capabilities. Only the parallel
+/// entry points request a task scheduler from the application.
+namespace onnxrt
+
+@derive(Copy)
+priv struct GemmPlan {
+    ta: blas.Transpose
+    tb: blas.Transpose
+    cols: u64
+    k: u64
+    alpha: f64
+    xs: u64
+    ws: u64
+}
+
+priv service CpuSchedule {
+    fn gemm(plan: GemmPlan, x: [f64], w: [f64], rows: u64, mut dest: [f64]) -> bool
+    fn conv(plan: ConvPlan, x: [f64], w: [f64], bias: [f64], table: [i64], span: u64, mut dest: [f64])
+}
+
+priv layer Serial: CpuSchedule {
+    fn gemm(plan: GemmPlan, x: [f64], w: [f64], rows: u64, mut dest: [f64]) -> bool {
+        gemm_block(plan, x, w, mut dest)
+    }
+
+    fn conv(plan: ConvPlan, x: [f64], w: [f64], bias: [f64], table: [i64], span: u64, mut dest: [f64]) {
+        conv_planes(plan, x, w, bias, table, 0, mut dest)
+    }
+}
+
+priv layer Parallel: CpuSchedule needs { std.tasks.Tasks } {
+    fn gemm(plan: GemmPlan, x: [f64], w: [f64], rows: u64, mut dest: [f64]) -> bool {
+        let error = std.sync.Atomic.new(false)
+        std.tasks.par_for_chunks_mut(mut dest, rows * plan.cols) { index, mut part =>
+            let start = index * rows * (if plan.ta is .Trans { 1 } else { plan.k })
+            if !gemm_block(plan, x[start..x.len()], w, mut part) { error.store(true, .Relaxed) }
+        }
+        !std.sync.Atomic.into_inner(move error)
+    }
+
+    fn conv(plan: ConvPlan, x: [f64], w: [f64], bias: [f64], table: [i64], span: u64, mut dest: [f64]) {
+        std.tasks.par_for_chunks_mut(mut dest, span * plan.size) { index, mut part =>
+            conv_planes(plan, x, w, bias, table, index * span, mut part)
+        }
+    }
+}

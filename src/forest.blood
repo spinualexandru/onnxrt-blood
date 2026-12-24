@@ -1,0 +1,106 @@
+namespace onnxrt
+
+// The older ML operators address a node by (tree_id, node_id). Index
+// children once and collect the sparse vote list at each leaf.
+priv struct ForestNode {
+    kind: i64 = -1
+    yes: u64 = 0
+    no: u64 = 0
+    votes: Vec<u64> = []
+}
+
+priv fn forest(n: Node, x: Tensor) -> Vec<Tensor> fails { Error } {
+    let (rows, cols) = feature_size(x)?
+    let classifier = n.op.ends_with("Classifier")
+    let classes = if classifier { ml_options(n, "classlabels")? } else { Tensor {} }
+    let size = if classifier { classes.len().to_i64() } else { int_attr(n, "n_targets", 1) }
+    let mode = text_attr(n, "aggregate_function", "SUM")
+    let scores = tree_output(.Float, rows, size, mode)?
+    let width = size.to_u64()
+    let trees = ints_attr(n, "nodes_treeids")
+    let ids = ints_attr(n, "nodes_nodeids")
+    let features = ints_attr(n, "nodes_featureids")
+    let splits = ml_values(n, "nodes_values")
+    let modes = ml_list(n, "nodes_modes")?
+    let yes = ints_attr(n, "nodes_truenodeids")
+    let no = ints_attr(n, "nodes_falsenodeids")
+    let missing = ints_attr(n, "nodes_missing_value_tracks_true")
+    let count_nodes = trees.len()
+    if count_nodes == 0 || ids.len() != count_nodes || modes.s.len() != count_nodes || features.len() != count_nodes ||
+        splits.len() != count_nodes || yes.len() != count_nodes || no.len() != count_nodes ||
+        (!missing.is_empty() && missing.len() != count_nodes) { fail problem("inconsistent decision tree arrays") }
+    let index: Map<str, u64> = Map.new()
+    let nodes = Vec.filled(count_nodes, ForestNode {})
+    let child = Vec.filled(count_nodes, false)
+    for j in 0..count_nodes {
+        let key = "${trees[j]}/${ids[j]}"
+        if index.contains(key) { fail problem("duplicate tree node") }
+        index.insert(move key, j)
+    }
+    for j in 0..count_nodes {
+        if modes.s[j] == "LEAF" { continue }
+        nodes[j].kind = match modes.s[j] {
+            "BRANCH_LEQ" => 0, "BRANCH_LT" => 1, "BRANCH_GTE" => 2,
+            "BRANCH_GT" => 3, "BRANCH_EQ" => 4, "BRANCH_NEQ" => 5,
+            _ => fail problem("unknown tree node mode"),
+        }
+        if features[j] < 0 || features[j].to_u64() >= cols { fail problem("feature index out of bounds") }
+        let .Some(t) = index.lookup("${trees[j]}/${yes[j]}") else { fail problem("missing true child") }
+        let .Some(f) = index.lookup("${trees[j]}/${no[j]}") else { fail problem("missing false child") }
+        child[t] = true
+        child[f] = true
+        nodes[j].yes = t
+        nodes[j].no = f
+    }
+    let roots = [j for j in 0..count_nodes if !child[j]]
+    if roots.is_empty() { fail problem("empty or cyclic forest") }
+    let prefix = if classifier { "class" } else { "target" }
+    let vt = ints_attr(n, "${prefix}_treeids")
+    let vn = ints_attr(n, "${prefix}_nodeids")
+    let targets = ints_attr(n, "${prefix}_ids")
+    let weights = ml_values(n, "${prefix}_weights")
+    let base = ml_values(n, "base_values")
+    let binary_class = classifier && width == 2
+    let positive = true
+    if vt.len() != weights.len() || vn.len() != vt.len() || targets.len() != vt.len() {
+        fail problem("inconsistent leaf weight arrays")
+    }
+    for j in 0..vt.len() {
+        let .Some(k) = index.lookup("${vt[j]}/${vn[j]}") else { fail problem("unknown leaf") }
+        if nodes[k].kind != -1 || targets[j] < 0 || targets[j] >= size { fail problem("invalid leaf weight") }
+        if targets[j] != 0 { binary_class = false }
+        if weights[j] < 0.0 { positive = false }
+        nodes[k].votes.push(j)
+    }
+    if !base.is_empty() && base.len() != width && !(binary_class && base.len() == 1) {
+        fail problem("wrong base score count")
+    }
+    for row in 0..rows {
+        for root in roots {
+            let at = root
+            let steps: u64 = 0
+            while nodes[at].kind != -1 {
+                if steps == count_nodes { fail problem("cyclic decision tree") }
+                let v = as_float(x, row * cols + features[at].to_u64())
+                let ok = branch_test(v, splits[at], nodes[at].kind, !missing.is_empty() && missing[at] != 0)?
+                at = if ok { nodes[at].yes } else { nodes[at].no }
+                steps += 1
+            }
+            for j in nodes[at].votes { aggregate(mut scores, row * width + targets[j].to_u64(), weights[j], mode)? }
+        }
+        for j in 0..width {
+            let k = row * width + j
+            if mode == "AVERAGE" { scores.f[k] /= roots.len().to_f64() }
+            if j < base.len() { scores.f[k] += base[j] }
+        }
+        if binary_class {
+            let p = scores.f[row * width]
+            scores.f[row * width + 1] = p
+            scores.f[row * width] = if positive { 1.0 - p } else { -p }
+        }
+    }
+    let post = text_attr(n, "post_transform", "NONE")
+    if !binary_class || (!positive && post == "LOGISTIC") || post == "PROBIT" { score_transform(mut scores, post)? }
+    if classifier { return [predicted(scores, classes)?, move scores] }
+    [move scores]
+}

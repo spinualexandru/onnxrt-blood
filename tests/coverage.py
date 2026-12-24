@@ -16,6 +16,7 @@ def main():
     differences = set(expected["matches_ort_only"])
     fixture_only = set(expected["matches_fixture_only"])
     evaluator_only = set(expected["matches_evaluator_only"])
+    seeded = set(expected["matches_seeded_evaluator"])
     regressions = []
     with (directory / "cases.csv").open("w", newline="") as stream:
         writer = csv.writer(stream)
@@ -33,6 +34,8 @@ def main():
         if status == "passed" and case in fixture_only and ref == "matches_fixture_only":
             continue
         if status == "matches_evaluator_only" and case in evaluator_only and ref == "ort_unavailable":
+            continue
+        if status == "matches_seeded_evaluator" and case in seeded and ref == "ort_unavailable":
             continue
         regressions.append((case, status, ref, detail))
     counts = collections.Counter(v[0] for v in direct.values())

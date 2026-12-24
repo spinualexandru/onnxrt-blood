@@ -1,0 +1,167 @@
+namespace onnxrt
+
+// A run owns its generators. Re-entering a loop body advances the existing
+// stream while a new run can replay it from an explicit seed.
+priv struct Streams {
+    seed: u64 = 0
+    generators: Map<str, Generator> = Map.new()
+    scope: str = ""
+    profile: bool = false
+    begin: u64 = 0
+    offloaded: bool = false
+    events: Vec<TraceEvent> = []
+}
+
+priv struct Generator {
+    words: Vec<u32>
+    pos: u64 = 624
+    extra: Option<f64> = .None
+}
+
+// MT19937 with the 53-bit uniform conversion used by NumPy RandomState.
+priv fn generator(seed: u64) -> Generator {
+    let words = Vec.filled<u32>(624, 0)
+    words[0] = (seed & 0xffffffff).to_u32()
+    for j in 1..624 {
+        let v = words[j - 1]
+        words[j] = (v ^ (v >> 30)).wrapping_mul(1812433253).wrapping_add(j.to_u32())
+    }
+    Generator { words }
+}
+
+priv fn random_word(mut g: Generator) -> u32 {
+    if g.pos == 624 {
+        for j in 0..624 {
+            let v = (g.words[j] & 0x80000000) | (g.words[(j + 1) % 624] & 0x7fffffff)
+            let odd: u32 = if v & 1 == 0 { 0 } else { 0x9908b0df }
+            g.words[j] = g.words[(j + 397) % 624] ^ (v >> 1) ^ odd
+        }
+        g.pos = 0
+    }
+    let y = g.words[g.pos]
+    g.pos += 1
+    y ^= y >> 11
+    y ^= (y << 7) & 0x9d2c5680
+    y ^= (y << 15) & 0xefc60000
+    y ^ (y >> 18)
+}
+
+priv fn uniform(mut g: Generator) -> f64 {
+    let hi = random_word(mut g) >> 5
+    let lo = random_word(mut g) >> 6
+    (hi.to_f64() * 67108864.0 + lo.to_f64()) / 9007199254740992.0
+}
+
+priv fn gaussian(mut g: Generator) -> f64 {
+    if g.extra is .Some(v) { g.extra = .None; return v }
+    loop {
+        let x = 2.0 * uniform(mut g) - 1.0
+        let y = 2.0 * uniform(mut g) - 1.0
+        let d = x * x + y * y
+        if d > 0.0 && d < 1.0 {
+            let scale = (-2.0 * d.ln() / d).sqrt()
+            g.extra = .Some(x * scale)
+            return y * scale
+        }
+    }
+}
+
+priv fn sample_classes(n: Node, x: Tensor, mut g: Generator) -> Tensor fails { Error } {
+    require_float(x)?
+    let samples = int_attr(n, "sample_size", 1)
+    let dtype = DType.from_code(int_attr(n, "dtype", 6))?
+    if !(dtype is .Int32 | .Int64) || samples < 1 || x.dims.len() != 2 || x.dims[1] == 0 {
+        fail problem("invalid Multinomial inputs")
+    }
+    let width = x.dims[1]
+    let y = zeros(dtype, [x.dims[0], samples.to_u64()])?
+    let cumulative = Vec.filled<f64>(width, 0.0)
+    for row in 0..x.dims[0] {
+        let peak = std.f64.NEG_INFINITY
+        for j in 0..width { peak = peak.max(x.f[row * width + j]) }
+        let sum: f64 = 0.0
+        for j in 0..width {
+            sum += (x.f[row * width + j] - peak).exp()
+            cumulative[j] = sum
+        }
+        if !sum.is_finite() || sum <= 0.0 { fail problem("invalid multinomial logits") }
+        for j in 0..y.dims[1] {
+            let p = uniform(mut g) * sum
+            let l: u64 = 0
+            let r = width - 1
+            while l < r {
+                let mid = (l + r) / 2
+                if cumulative[mid] > p { r = mid } else { l = mid + 1 }
+            }
+            y.i[row * y.dims[1] + j] = l.to_i64()
+        }
+    }
+    y
+}
+
+priv fn sample_values(n: Node, x: Tensor, mut g: Generator) -> Tensor fails { Error } {
+    if n.op == "Multinomial" { return sample_classes(n, x, mut g)? }
+    let like = !n.sources.is_empty()
+    if !like && attr(n, "shape").is_none() { fail problem("missing random tensor shape") }
+    let shape = if like { x.dims.clone() } else { dimensions(ints_attr(n, "shape"))? }
+    let dtype = DType.from_code(int_attr(n, "dtype", if like { x.dtype.code() } else { 1 }))?
+    let y = zeros(dtype, move shape)?
+    if n.op == "Bernoulli" {
+        require_float(x)?
+        if dtype.is_complex() || dtype is .String { fail problem("invalid Bernoulli output type") }
+        for j in 0..x.len() {
+            let p = x.f[j]
+            if !(p >= 0.0 && p <= 1.0) { fail problem("probability outside [0, 1]") }
+            let u = uniform(mut g)
+            let v = bit(if p <= 0.5 { u > 1.0 - p } else { u <= p })
+            if dtype.is_float() { y.f[j] = v.to_f64() } else { y.i[j] = v }
+        }
+        return y
+    }
+    require_float(y)?
+    if n.op.starts_with("RandomNormal") {
+        let mean = float_attr(n, "mean", 0.0)
+        let scale = float_attr(n, "scale", 1.0)
+        if scale < 0.0 { fail problem("negative standard deviation") }
+        for v in mut y.f { v = mean + scale * gaussian(mut g) }
+    } else {
+        let low = float_attr(n, "low", 0.0)
+        let high = float_attr(n, "high", 1.0)
+        if high <= low { fail problem("empty uniform range") }
+        for v in mut y.f { v = low + (high - low) * uniform(mut g) }
+    }
+    y
+}
+
+priv fn stochastic(n: Node, a: Vec<view Tensor>, mut streams: Streams) -> Vec<Tensor> fails { Error } {
+    if n.op == "Dropout" && (!present(n, 2) || !condition(a[2])?) { return dropout(n, a)? }
+    let key = "${streams.scope}/${n.outputs[0]}"
+    let seed = streams.seed.wrapping_add(n.random_index.wrapping_mul(2654435761))
+    if attr(n, "seed") is .Some(s) {
+        if n.op == "Dropout" { seed = s.int_value.cast_unsigned() } else {
+            if !s.float_value.is_finite() || s.float_value.abs() > 4294967295.0 { fail problem("invalid random seed") }
+            seed = s.float_value.to_i64().cast_unsigned()
+        }
+    }
+    let g = streams.generators.remove(key) ?? generator(seed)
+    let result: Vec<Tensor> = []
+    if n.op == "Dropout" {
+        let x = a[0]
+        require_float(x)?
+        let ratio: f64 = 0.5
+        if present(n, 1) {
+            require_float(a[1])?
+            if a[1].len() != 1 { fail problem("expected a scalar dropout ratio") }
+            ratio = a[1].f[0]
+        }
+        if !(ratio >= 0.0 && ratio < 1.0) { fail problem("dropout ratio outside [0, 1)") }
+        let y = zeros(x.dtype, x.dims.clone())?
+        let mask = zeros(.Bool, x.dims.clone())?
+        for j in 0..x.len() {
+            if uniform(mut g) >= ratio { mask.i[j] = 1; y.f[j] = x.f[j] / (1.0 - ratio) }
+        }
+        result = [move y, move mask]
+    } else { result.push(sample_values(n, a[0], mut g)?) }
+    streams.generators.insert(move key, move g)
+    result
+}

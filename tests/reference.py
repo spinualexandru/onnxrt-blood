@@ -139,7 +139,10 @@ def main():
     parser.add_argument("binary", type=Path)
     parser.add_argument("models", nargs="*", type=Path, help="additional static float-input models")
     parser.add_argument("--optimized", action="store_true", help="also test ORT extended graph exports")
+    parser.add_argument("--nchwc-block", choices=["8", "16"], help="also test machine-specific ORT exports")
+    parser.add_argument("--threads", type=int, default=1, help="Blood CPU worker limit for additional models")
     args = parser.parse_args()
+    workers = ["--threads", str(args.threads)]
     binary = args.binary.resolve()
     rng = np.random.default_rng(42)
     print(f"ONNX Runtime {ort.__version__}")
@@ -160,9 +163,18 @@ def main():
                 options.optimized_model_filepath = str(optimized)
             session = ort.InferenceSession(str(model), options, providers=["CPUExecutionProvider"])
             inputs = [model_rng.random([d if isinstance(d, int) else 1 for d in x.shape], dtype=np.float32) for x in session.get_inputs()]
-            check(binary, model, inputs, work)
+            check(binary, model, inputs, work, workers)
             if args.optimized:
-                check(binary, optimized, inputs, work, original=model)
+                check(binary, optimized, inputs, work, workers, original=model)
+                for level in ("EXTENDED", "ALL"):
+                    if level == "ALL" and not args.nchwc_block:
+                        continue
+                    target = work / f"{level}-{model.stem}.ort"
+                    options.graph_optimization_level = getattr(ort.GraphOptimizationLevel, "ORT_ENABLE_" + level)
+                    options.optimized_model_filepath = str(target)
+                    ort.InferenceSession(str(model), options, providers=["CPUExecutionProvider"])
+                    flags = ["--nchwc-block", args.nchwc_block] if level == "ALL" else []
+                    check(binary, target, inputs, work, workers + flags, original=model)
 
 
 if __name__ == "__main__":

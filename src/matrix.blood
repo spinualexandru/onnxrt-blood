@@ -1,6 +1,15 @@
 namespace onnxrt
 
-priv fn matrix(n: Node, a: Vec<view Tensor>) -> Tensor fails { Error } {
+// Give each row block an independent stateless BLAS implementation.
+priv fn gemm_block(s: GemmPlan, x: [f64], w: [f64], mut y: [f64]) -> bool {
+    let rows = y.len() / s.cols
+    provide { blas.Ref } {
+        let status = try blas.Blas.dgemm(s.ta, s.tb, rows, s.cols, s.k, s.alpha, x, s.xs, w, s.ws, 1.0, mut y, s.cols)
+        !status.is_err()
+    }
+}
+
+priv fn matrix(n: Node, a: Vec<view Tensor>) -> Tensor needs { CpuSchedule } fails { Error } {
     let x = a[0]
     let w = a[1]
     let gemm = n.op == "Gemm" || n.op == "com.microsoft.FusedGemm"
@@ -56,13 +65,13 @@ priv fn matrix(n: Node, a: Vec<view Tensor>) -> Tensor fails { Error } {
         let cy = b * m * cols
         if x.dtype.is_float() {
             let block = y.f.items.slice_mut(cy, cy + m * cols)
-            provide { blas.Ref } {
-                let status = try blas.Blas.dgemm(trans_a, trans_b, m, cols, k, alpha,
-                    x.f.view_of()[ax..ax + m * k], left[p + 1],
-                    w.f.view_of()[bw..bw + k * cols], right[q + 1],
-                    1.0, mut block, cols)
-                if status.is_err() { fail problem("invalid BLAS matrix layout") }
-            }
+            let plan = GemmPlan { ta: trans_a, tb: trans_b, cols, k, alpha, xs: left[p + 1], ws: right[q + 1] }
+            let l = x.f.view_of()[ax..ax + m * k]
+            let r = w.f.view_of()[bw..bw + k * cols]
+            let ok = if n.threads > 1 && m > 1 && m * cols * k >= 32768 {
+                CpuSchedule.gemm(plan, l, r, 1 + (m - 1) / n.threads, mut block)
+            } else { gemm_block(plan, l, r, mut block) }
+            if !ok { fail problem("invalid BLAS matrix layout") }
         } else {
             for row in 0..m {
                 for col in 0..cols {

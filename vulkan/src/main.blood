@@ -1,0 +1,141 @@
+/// Optional Vulkan compute provider. Unsupported shapes stay on the
+/// regular Blood kernels. Device errors propagate to the caller.
+namespace vkclient
+
+extern service Device {
+    fn dispatch(params: [u32], a: [f32], b: [f32], bias: [f32], mut y: [f32]) -> i32 = "obb_vk_dispatch"
+    fn close() = "obb_vk_close"
+}
+
+priv fn launch(move shape: Vec<u64>, mut params: Vec<u32>, a: [f32], b: [f32], c: [f32]) -> Option<Vec<onnxrt.Tensor>> needs { Device } fails { onnxrt.Error } {
+    let count: u64 = 1
+    for d in shape {
+        if d == 0 || d > 33554432 / count { return .None }
+        count *= d
+    }
+    if a.len() > 33554432 || b.len() > 33554432 || c.len() > 33554432 { return .None }
+    params[1] = count.to_u32()
+    let y = Vec.filled<f32>(count, 0.0)
+    let buf = y.items.slice_mut(0, count)
+    let status = Device.dispatch(params, a, b, c, mut buf)
+    if status != 0 { fail onnxrt.Error { message: "Vulkan compute failed ($status)" } }
+    .Some([onnxrt.Tensor.from_f32(move shape, y)?])
+}
+
+priv fn product(n: onnxrt.Node, a: Vec<view onnxrt.Tensor>, mut p: Vec<u32>) -> Option<Vec<onnxrt.Tensor>> needs { Device } fails { onnxrt.Error } {
+    let gemm = n.operator() == "Gemm"
+    let x = a[0].shape()
+    let y = a[1].shape()
+    if x.len() < 2 || y.len() < 2 || (gemm && (x.len() != 2 || y.len() != 2)) { return .None }
+    let i = x.len() - 2
+    let j = y.len() - 2
+    if i != 0 && j != 0 && x[0..i].to_vec() != y[0..j].to_vec() { return .None }
+    let shape = if i > j { x[0..i].to_vec() } else { y[0..j].to_vec() }
+    let ta = gemm && n.integer("transA", 0) != 0
+    let tb = gemm && n.integer("transB", 0) != 0
+    let m = if ta { x[i + 1] } else { x[i] }
+    let k = if ta { x[i] } else { x[i + 1] }
+    let cols = if tb { y[j] } else { y[j + 1] }
+    let inner = if tb { y[j + 1] } else { y[j] }
+    if k != inner { return .None }
+    shape.push(m)
+    shape.push(cols)
+    p[2] = m.to_u32()
+    p[3] = cols.to_u32()
+    p[4] = k.to_u32()
+    p[5] = if ta { 1 } else { 0 }
+    p[6] = if tb { 1 } else { 0 }
+    p[7] = n.real("alpha", 1.0).to_f32().to_bits()
+    p[8] = n.real("beta", 1.0).to_f32().to_bits()
+    p[11] = if i > 0 { (m * k).to_u32() } else { 0 }
+    p[12] = if j > 0 { (cols * k).to_u32() } else { 0 }
+    let bias: Vec<f32> = [0.0]
+    if n.has_input(2) {
+        let dims = a[2].shape()
+        if dims.len() > 2 { return .None }
+        if dims.len() > 0 && dims[dims.len() - 1] != 1 {
+            if dims[dims.len() - 1] != cols { return .None }
+            p[10] = 1
+        }
+        if dims.len() == 2 && dims[0] != 1 {
+            if dims[0] != m { return .None }
+            p[9] = dims[1].to_u32()
+        }
+        bias = a[2].to_f32()?
+    }
+    launch(move shape, mut p, a[0].to_f32()?, a[1].to_f32()?, bias)?
+}
+
+priv fn convolution(n: onnxrt.Node, a: Vec<view onnxrt.Tensor>, mut p: Vec<u32>) -> Option<Vec<onnxrt.Tensor>> needs { Device } fails { onnxrt.Error } {
+    let x = a[0].shape()
+    let w = a[1].shape()
+    let group = n.integer("group", 1)
+    if x.len() != 4 || w.len() != 4 || group < 1 || group > x[1].to_i64() || w[0] % group.to_u64() != 0 ||
+        w[1] * group.to_u64() != x[1] || n.text("auto_pad", "NOTSET") != "NOTSET" { return .None }
+    let strides = n.integers("strides")
+    let pads = n.integers("pads")
+    let dilation = n.integers("dilations")
+    let kernel = n.integers("kernel_shape")
+    if strides.is_empty() { strides = [1, 1] }
+    if pads.is_empty() { pads = [0, 0, 0, 0] }
+    if dilation.is_empty() { dilation = [1, 1] }
+    if strides.len() != 2 || pads.len() != 4 || dilation.len() != 2 { return .None }
+    if !kernel.is_empty() && kernel != [w[2].to_i64(), w[3].to_i64()] { return .None }
+    let shape: Vec<u64> = [x[0], w[0]]
+    p[0] = 10
+    p[2] = x[1].to_u32()
+    p[3] = w[0].to_u32()
+    p[4] = w[1].to_u32()
+    for j in 0..2 {
+        if pads[j] < 0 || pads[j + 2] < 0 || pads[j] > 65535 || pads[j + 2] > 65535 || dilation[j] < 1 ||
+            dilation[j] > 65535 || strides[j] < 1 || strides[j] > 65535 { return .None }
+        let total = x[j + 2].to_i64() + pads[j] + pads[j + 2] - 1 - dilation[j] * (w[j + 2].to_i64() - 1)
+        if total < 0 { return .None }
+        shape.push((total / strides[j] + 1).to_u64())
+        p[5 + j] = x[2 + j].to_u32()
+        p[7 + j] = w[2 + j].to_u32()
+        p[9 + j] = shape[2 + j].to_u32()
+        p[11 + j] = strides[j].to_u32()
+        p[13 + j] = pads[j].to_u32()
+        p[15 + j] = dilation[j].to_u32()
+    }
+    let bias: Vec<f32> = [0.0]
+    if n.has_input(2) {
+        if a[2].len() != w[0] { return .None }
+        bias = a[2].to_f32()?
+        p[17] = 1
+    }
+    launch(move shape, mut p, a[0].to_f32()?, a[1].to_f32()?, bias)?
+}
+
+priv layer Vulkan: onnxrt.ExecutionProvider needs { Device } {
+    fn compute(n: onnxrt.Node, inputs: Vec<view onnxrt.Tensor>) -> Option<Vec<onnxrt.Tensor>> fails { onnxrt.Error } {
+        let p = Vec.filled<u32>(18, 0)
+        for j in 0..n.input_count() {
+            if n.has_input(j) && (!(inputs[j].dtype() is .Float) || !(inputs[j].kind() is .Dense) || inputs[j].len() == 0) {
+                return .None
+            }
+        }
+        if n.operator() == "MatMul" || n.operator() == "Gemm" { return product(n, inputs, mut p)? }
+        if n.operator() == "Conv" { return convolution(n, inputs, mut p)? }
+        p[0] = match n.operator() {
+            "Relu" => 1, "Sigmoid" => 2, "Tanh" => 3, "Neg" => 4, "Abs" => 5,
+            "Add" => 6, "Sub" => 7, "Mul" => 8, "Div" => 9,
+            _ => return .None,
+        }
+        let b: Vec<f32> = [0.0]
+        if n.has_input(1) {
+            if inputs[0].shape().to_vec() != inputs[1].shape().to_vec() { return .None }
+            b = inputs[1].to_f32()?
+        }
+        launch(inputs[0].shape().to_vec(), mut p, inputs[0].to_f32()?, b, [0.0])?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, Device, Vulkan } {
+        let code = onnxrt.command(std.os.args())
+        Device.close()
+        code
+    }
+}

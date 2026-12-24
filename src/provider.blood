@@ -1,0 +1,29 @@
+/// An application can handle nodes on another device or implement operators
+/// in a custom domain. Returning None delegates to the built-in CPU kernel.
+namespace onnxrt
+
+pub service ExecutionProvider {
+    fn compute(n: Node, inputs: Vec<view Tensor>) -> Option<Vec<Tensor>> fails { Error }
+}
+
+pub layer Cpu: ExecutionProvider {
+    fn compute(n: Node, inputs: Vec<view Tensor>) -> Option<Vec<Tensor>> fails { Error } {
+        .None
+    }
+}
+
+pub fn Node.operator(n: Node) -> view str { n.op }
+pub fn Node.name(n: Node) -> view str { n.name }
+pub fn Node.opset(n: Node) -> i64 { n.version }
+pub fn Node.input_count(n: Node) -> u64 { n.inputs.len() }
+pub fn Node.output_count(n: Node) -> u64 { n.outputs.len() }
+pub fn Node.has_input(n: Node, index: u64) -> bool { index < n.inputs.len() && present(n, index) }
+pub fn Node.integer(n: Node, key: str, fallback: i64) -> i64 { int_attr(n, key, fallback) }
+pub fn Node.real(n: Node, key: str, fallback: f64) -> f64 { float_attr(n, key, fallback) }
+pub fn Node.text(n: Node, key: str, fallback: str) -> str { text_attr(n, key, fallback) }
+pub fn Node.integers(n: Node, key: str) -> Vec<i64> { ints_attr(n, key) }
+
+pub fn InferenceSession.run_with_provider(s: InferenceSession, move feeds: Map<str, Tensor>, names: [str], seed: u64) -> Map<str, Tensor> needs { ExecutionProvider, std.tasks.Tasks } fails { Error } {
+    let streams = Streams { seed }
+    provide { NoTrace, Parallel } { evaluate(s, move feeds, names, mut streams)? }
+}

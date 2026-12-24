@@ -95,7 +95,7 @@ priv fn make_windows(n: Node, input: [u64], kernel: [u64], transposed: bool) -> 
     Windows { dims: shape, table, width, size }
 }
 
-priv fn convolution(n: Node, a: Vec<view Tensor>) -> Tensor fails { Error } {
+priv fn convolution(n: Node, a: Vec<view Tensor>) -> Tensor needs { CpuSchedule } fails { Error } {
     let x = a[0]
     let w = a[1]
     require_float(x)?
@@ -130,27 +130,54 @@ priv fn convolution(n: Node, a: Vec<view Tensor>) -> Tensor fails { Error } {
     let shape: Vec<u64> = [x.dims[0], filters]
     for d in win.dims { shape.push(d) }
     let y = zeros(x.dtype, move shape)?
-    for b in 0..x.dims[0] {
-        for f in 0..filters {
-            let first = f / cout * cin
-            let bias = if present(n, 2) { a[2].f[f] } else { 0.0 }
-            let dst = (b * filters + f) * win.size
-            for j in 0..win.size {
-                let sum = bias
-                for c in 0..cin {
-                    let src = (b * channels + first + c) * pixels
-                    let weight = if trans { ((first + c) * cout + f % cout) * win.width }
-                        else { (f * cin + c) * win.width }
-                    for k in 0..win.width {
-                        let p = win.table[j * win.width + k]
-                        if p >= 0 { sum += x.f[src + p.to_u64()] * w.f[weight + k] }
-                    }
-                }
-                y.f[dst + j] = sum
-            }
-        }
+    if y.len() == 0 { return y }
+    let spec = ConvPlan { channels, filters, cin, cout, pixels, width: win.width, size: win.size, trans }
+    let bias: [f64] = if present(n, 2) { a[2].floats() } else { x.f.view_of()[0..0] }
+    let planes = x.dims[0] * filters
+    let dest = y.f.items.slice_mut(0, planes * win.size)
+    if n.threads > 1 && planes > 1 && planes * win.size * cin * win.width >= 32768 {
+        let span = 1 + (planes - 1) / n.threads
+        CpuSchedule.conv(spec, x.f, w.f, bias, win.table, span, mut dest)
+    } else {
+        conv_planes(spec, x.f, w.f, bias, win.table, 0, mut dest)
     }
     y
+}
+
+@derive(Copy)
+priv struct ConvPlan {
+    channels: u64
+    filters: u64
+    cin: u64
+    cout: u64
+    pixels: u64
+    width: u64
+    size: u64
+    trans: bool
+}
+
+// A worker owns full output planes. Each dot product uses the same
+// accumulation order regardless of the requested number of workers.
+priv fn conv_planes(s: ConvPlan, x: [f64], w: [f64], bias: [f64], table: [i64], start: u64, mut y: [f64]) {
+    for plane in 0..y.len() / s.size {
+        let f = (start + plane) % s.filters
+        let b = (start + plane) / s.filters
+        let first = f / s.cout * s.cin
+        let init = if bias.is_empty() { 0.0 } else { bias[f] }
+        for j in 0..s.size {
+            let sum = init
+            for c in 0..s.cin {
+                let src = (b * s.channels + first + c) * s.pixels
+                let weight = if s.trans { ((first + c) * s.cout + f % s.cout) * s.width }
+                    else { (f * s.cin + c) * s.width }
+                for k in 0..s.width {
+                    let p = table[j * s.width + k]
+                    if p >= 0 { sum += x[src + p.to_u64()] * w[weight + k] }
+                }
+            }
+            y[plane * s.size + j] = sum
+        }
+    }
 }
 
 priv fn column_index(pos: u64, shape: [u64]) -> u64 {

@@ -1,0 +1,197 @@
+namespace onnxrt
+
+priv fn string_operand(n: Node, j: u64) -> bool {
+    if n.op.starts_with("ai.onnx.ml.") { return true }
+    match n.kernel {
+        .Text | .Shape | .Cast | .Reshape | .Transpose | .Slice | .Concat | .Split | .Expand | .Where |
+        .Gather | .Reverse | .Compress | .Unique | .UpdateCache | .Space => true,
+        .Elements | .IndexND => text_attr(n, "reduction", "none") == "none",
+        .OneHot => j == 2,
+        .Binary => n.op == "Equal",
+        _ => false,
+    }
+}
+
+priv fn text_cast(x: Tensor, dtype: DType) -> Tensor fails { Error } {
+    if x.dtype == dtype { return x.clone() }
+    let y = zeros(dtype, x.dims.clone())?
+    for j in 0..x.len() {
+        if dtype is .String {
+            y.s[j] = if x.dtype.is_float() {
+                let v = x.f[j]
+                if v.is_nan() { "NaN" } else if v.is_infinite() { if v < 0.0 { "-INF" } else { "INF" } }
+                else if x.dtype is .Float { std.text.show(v.to_f32()) } else { std.text.show(v) }
+            } else if x.dtype is .UInt64 { std.text.show(x.i[j].cast_unsigned()) } else { std.text.show(x.i[j]) }
+        } else {
+            let word = x.s[j].trim()
+            if dtype.is_float() {
+                y.f[j] = match std.text.lower(word) {
+                    "nan" => std.f64.NAN, "inf" | "+inf" | "infinity" => std.f64.INFINITY,
+                    "-inf" | "-infinity" => std.f64.NEG_INFINITY,
+                    _ => std.num.parse_f64(word) catch {
+                        std.Malformed { .. } => fail problem("invalid floating point text"),
+                    },
+                }
+            } else if dtype is .UInt64 {
+                let v = std.num.parse_u64(word) catch {
+                    std.Malformed { .. } | std.Overflow { .. } => fail problem("invalid unsigned integer text"),
+                }
+                y.i[j] = v.cast_signed()
+            } else {
+                let v = std.num.parse_i64(word) catch {
+                    std.Malformed { .. } | std.Overflow { .. } => fail problem("invalid integer text"),
+                }
+                if narrow_int(dtype, v) != v { fail problem("integer text outside destination type") }
+                y.i[j] = v
+            }
+        }
+    }
+    y
+}
+
+priv fn text_op(n: Node, a: Vec<view Tensor>) -> Vec<Tensor> fails { Error } {
+    let x = a[0]
+    if n.op == "TfIdfVectorizer" { return [vectorize(n, x)?] }
+    if !(x.dtype is .String) { fail problem("expected string data") }
+    if n.op == "RegexFullMatch" {
+        let re = regex.Matcher.compile(text_attr(n, "pattern", ""), regex.CompileOptions {}) catch {
+            regex.Refused { why, .. } => fail problem("invalid pattern ($why)"),
+        }
+        return [Tensor.from_ints(.Bool, x.dims.clone(), [bit(re.matches(v)) for v in x.s])?]
+    }
+    if n.op == "StringConcat" {
+        same_type(x, a[1])?
+        let y = zeros(.String, broadcast(x.dims, a[1].dims)?)?
+        let left = aligned(x.dims, y.dims)?
+        let right = aligned(a[1].dims, y.dims)?
+        for j in 0..y.len() {
+            y.s[j] = x.s[offset(j, y.dims, left)].clone()
+            y.s[j].push(a[1].s[offset(j, y.dims, right)])
+        }
+        return [move y]
+    }
+    if n.op == "StringNormalizer" {
+        if x.dims.len() != 1 && !(x.dims.len() == 2 && x.dims[0] == 1) { fail problem("expected [C] or [1,C]") }
+        let sensitive = int_attr(n, "is_case_sensitive", 0) != 0
+        let remove: Set<str> = []
+        if attr(n, "stopwords") is .Some(words) {
+            for w in words.strings { remove.insert(if sensitive { w.clone() } else { std.text.lower(w) }) }
+        }
+        let action = text_attr(n, "case_change_action", "NONE")
+        let out: Vec<str> = []
+        for v in x.s {
+            if remove.contains(if sensitive { v.clone() } else { std.text.lower(v) }) { continue }
+            out.push(match action {
+                "UPPER" => std.text.upper(v), "LOWER" => std.text.lower(v), "NONE" => v.clone(),
+                _ => fail problem("unsupported case change action"),
+            })
+        }
+        if out.is_empty() { out.push("") }
+        let shape = x.dims.clone()
+        shape[x.dims.len() - 1] = out.len()
+        return [Tensor.from_strings(move shape, move out)?]
+    }
+    let separator = text_attr(n, "delimiter", "")
+    let limit = int_attr(n, "maxsplit", -1)
+    let rows: Vec<Vec<str>> = []
+    let width: u64 = 0
+    for v in x.s {
+        let words = if separator.is_empty() { whitespace_words(v, limit) }
+            else { std.text.splitn(v, separator, if limit < 0 { std.u64.MAX } else { limit.to_u64() + 1 }) }
+        width = std.num.max(width, words.len())
+        rows.push(move words)
+    }
+    let shape = x.dims.clone()
+    shape.push(width)
+    let words = zeros(.String, move shape)?
+    let sizes = zeros(.Int64, x.dims.clone())?
+    for j in 0..rows.len() {
+        sizes.i[j] = rows[j].len().to_i64()
+        for k in 0..rows[j].len() { words.s[j * width + k] = rows[j][k].clone() }
+    }
+    [move words, move sizes]
+}
+
+priv fn whitespace_words(v: str, limit: i64) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    let start: u64 = 0
+    let in_word = false
+    for ch in v.chars() {
+        if std.text.is_whitespace(ch) {
+            if in_word { out.push(v[start..at].clone()) }
+            in_word = false
+        } else if !in_word {
+            if out.len().to_i64() == limit { out.push(v[at..v.len()].clone()); return out }
+            start = at
+            in_word = true
+        }
+        at += if ch < 128 { 1 } else if ch < 2048 { 2 } else if ch < 65536 { 3 } else { 4 }
+    }
+    if in_word { out.push(v[start..at].clone()) }
+    out
+}
+
+// ONNX indexes the pool in tokens, and the feature map in complete n-grams.
+// Each skipped n-gram has an equal gap between consecutive tokens.
+priv fn vectorize(n: Node, x: Tensor) -> Tensor fails { Error } {
+    let words = x.dtype is .String
+    if !words { require_indices(x)? }
+    if x.dims.len() > 2 { fail problem("expected scalar, vector or matrix of tokens") }
+    let starts = ints_attr(n, "ngram_counts")
+    let indices = ints_attr(n, "ngram_indexes")
+    let lo = int_attr(n, "min_gram_length", 1)
+    let hi = int_attr(n, "max_gram_length", 1)
+    let skip = int_attr(n, "max_skip_count", 0)
+    let mode = text_attr(n, "mode", "TF")
+    let pool_key = if words { "pool_strings" } else { "pool_int64s" }
+    let .Some(pool) = attr(n, pool_key) else { fail problem("missing token pool") }
+    let total = if words { pool.strings.len() } else { pool.ints.len() }
+    if starts.is_empty() || starts[0] != 0 || lo < 1 || hi < lo || skip < 0 ||
+        (mode != "TF" && mode != "IDF" && mode != "TFIDF") { fail problem("invalid n-gram configuration") }
+    let weights: Vec<f32> = if attr(n, "weights") is .Some(w) { w.floats.clone() } else { [] }
+    if !weights.is_empty() && weights.len() != indices.len() { fail problem("invalid n-gram weights") }
+    let cols: u64 = 0
+    for idx in indices {
+        if idx < 0 { fail problem("negative feature index") }
+        cols = std.num.max(cols, idx.to_u64() + 1)
+    }
+    let batch = x.dims.len() == 2
+    let rows = if batch { x.dims[0] } else { 1 }
+    let len = if batch { x.dims[1] } else { x.len() }
+    let y = zeros(.Float, if batch { [rows, cols] } else { [cols] })?
+    let id: u64 = 0
+    for k in 0..starts.len() {
+        let size = k + 1
+        let stop = if size < starts.len() { starts[size] } else { total.to_i64() }
+        if starts[k] < 0 || stop < starts[k] || stop > total.to_i64() ||
+            (stop - starts[k]).to_u64() % size != 0 { fail problem("malformed n-gram pool") }
+        let pos = starts[k].to_u64()
+        while pos < stop.to_u64() {
+            if id >= indices.len() { fail problem("missing n-gram index") }
+            if size.to_i64() >= lo && size.to_i64() <= hi && size <= len {
+                let max_step = if size == 1 { 1 } else { std.num.min(skip.to_u64() + 1, (len - 1) / (size - 1)) }
+                for b in 0..rows {
+                    let freq: u64 = 0
+                    for step in 1..=max_step {
+                        for start in 0..len - (size - 1) * step {
+                            let found = for j in 0..size {
+                                let token = b * len + start + j * step
+                                if (words && x.s[token] != pool.strings[pos + j]) ||
+                                    (!words && x.i[token] != pool.ints[pos + j]) { break false }
+                            } else { true }
+                            if found { freq += 1 }
+                        }
+                    }
+                    let weight = if mode == "TF" || weights.is_empty() { 1.0 } else { weights[id].to_f64() }
+                    let value = if mode == "IDF" && freq > 0 { 1.0 } else { freq.to_f64() }
+                    y.f[b * cols + indices[id].to_u64()] += weight * value
+                }
+            }
+            pos += size
+            id += 1
+        }
+    }
+    if id != indices.len() { fail problem("invalid n-gram index count") }
+    y
+}
