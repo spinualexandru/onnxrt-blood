@@ -96,9 +96,10 @@ def classical(runner):
     check("TreeEnsembleRegressor", **tree, n_targets=1, target_treeids=[0, 0], target_ids=[0, 0],
           target_nodeids=[1, 2], target_weights=[0.1, 0.9], base_values=[0.4])
     for weights in ([0.2, 0.9], [-0.5, 1.3]):
-        check("TreeEnsembleClassifier", classify=True, **tree, classlabels_int64s=[2, 5],
-              class_treeids=[0, 0], class_ids=[0, 0], class_nodeids=[1, 2], class_weights=weights,
-              post_transform="LOGISTIC")
+        for transform in ("NONE", "LOGISTIC"):
+            check("TreeEnsembleClassifier", classify=True, **tree, classlabels_int64s=[2, 5],
+                  class_treeids=[0, 0], class_ids=[0, 0], class_nodeids=[1, 2], class_weights=weights,
+                  post_transform=transform)
     common = dict(kernel_params=[0.3, 0.2, 2.], support_vectors=[1., 0., 0., 1.],
                   coefficients=[1., -1.], rho=[0.1])
     for kernel in ("LINEAR", "POLY", "SIGMOID", "RBF"):
@@ -273,6 +274,64 @@ def checkpoint(runner):
     print("Checkpoint reload, reset and resumption passed")
 
 
+def streaming(runner):
+    """Continue both a finite convolution history and a recurrent state."""
+    from onnx.reference import ReferenceEvaluator
+
+    rng = np.random.default_rng(42)
+    x = rng.normal(0, 0.3, (2, 4, 9)).astype("f")
+    weights = nh.from_array(rng.normal(0, 0.4, (4, 1, 4)).astype("f"), "w")
+    history = np.zeros((2, 4, 3), "f")
+    state = np.zeros((2, 2, 2, 2), "f")
+    nodes = [
+        h.make_node("CausalConvWithState", ["x", "w", "", "history"], ["conv", "next_history"],
+                    activation="silu"),
+        h.make_node("Transpose", ["conv"], ["qkv"], perm=[0, 2, 1]),
+        h.make_node("LinearAttention", ["qkv", "qkv", "qkv", "state"], ["y", "next_state"],
+                    q_num_heads=2, kv_num_heads=2, update_rule="linear"),
+    ]
+    m = model(nodes, [info("x", [2, 4, "length"]), info("history", history.shape),
+                      info("state", state.shape)],
+              [info("y", [2, "length", 4]), info("next_history", history.shape),
+               info("next_state", state.shape)], initializer=[weights])
+    m.opset_import[0].version = 27
+    onnx.checker.check_model(m)
+    expected = ReferenceEvaluator(m).run(None, {"x": x, "history": history, "state": state})
+    full = runner.run(m, [x, history, state])
+    for result, ref in zip(full, expected, strict=True):
+        compare(result, ref)
+    pieces = []
+    for chunk in np.split(x, [1, 6, 8], axis=2):
+        y, history, state = runner.run(m, [chunk, history, state])
+        pieces.append(y)
+    for result, ref in zip((np.concatenate(pieces, axis=1), history, state), full, strict=True):
+        np.testing.assert_array_equal(result, ref)
+    print("Chunked convolution and linear attention match one-shot inference")
+
+
+def modifiers(runner):
+    """Each modifier captures a different outer tensor."""
+    dims = [1, 1, 2, 2]
+    score = h.make_graph([h.make_node("Add", ["s", "bias"], ["logits"])],
+                         "scores", [info("s", dims)], [info("logits", dims)])
+    prob = h.make_graph([h.make_node("Mul", ["p", "weight"], ["probs"])],
+                        "probabilities", [info("p", dims)], [info("probs", dims)])
+    node = h.make_node("FlexAttention", ["x", "x", "x"], ["y"], domain="ai.onnx.preview",
+                       score_mod=score, prob_mod=prob, scale=1.)
+    m = model([node], [info("x", dims), info("bias", [2]), info("weight", [2])],
+              [info("y", dims)], domains=[("ai.onnx.preview", 1)])
+    onnx.checker.check_model(m)
+    x = np.eye(2, dtype="f").reshape(dims)
+    bias = np.array([0., 1.], "f")
+    weight = np.array([0.5, 1.5], "f")
+    scores = np.exp(x + bias)
+    expected = (scores / scores.sum(axis=-1, keepdims=True)) * weight
+    for options in ([], ["--no-optimize"]):
+        y, = runner.run(m, [x, bias, weight], options=options)
+        compare(y, expected)
+    print("FlexAttention subgraph captures passed")
+
+
 def sampling(runner):
     # Exercise both repeated draws and explicit seeds on large batches.
     n = 16384
@@ -307,5 +366,7 @@ if __name__ == "__main__":
         threaded(runner)
         training(runner)
         checkpoint(runner)
+        streaming(runner)
+        modifiers(runner)
         sampling(runner)
         print(f"Passed {runner.count} additional CPU comparisons, training and sampling")

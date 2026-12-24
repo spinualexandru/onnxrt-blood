@@ -56,6 +56,7 @@ pub struct Node {
     priv targets: Vec<u64> = []
     priv release: Vec<u64> = []
     priv loss_slot: u64 = 0
+    priv score_mod: bool = false
     priv tape: Vec<u64> = []
     priv differentiate: Vec<bool> = []
     priv bodies: Vec<InferenceSession> = []
@@ -305,7 +306,7 @@ priv fn parse_model(data: [u8], blobs: Map<str, Vec<u8>>) -> (Graph, i64, i64, C
     let .Some(field) = graph else { fail problem("missing graph in ModelProto") }
     if ir < 3 || ir > 13 { fail problem("unsupported ONNX IR version $ir") }
     if catalog.versions.len() == 0 { fail problem("missing opset imports") }
-    if version != 0 && version != 1 && (version < 6 || version > 25) { fail problem("unsupported ONNX opset $version (expected 6–25)") }
+    if version != 0 && version != 1 && (version < 6 || version > 27) { fail problem("unsupported ONNX opset $version (expected 6–27)") }
     let g = parse_graph(r.bytes_view(data, field)?, blobs, false)?
     metadata.graph_description = g.metadata.graph_description.clone()
     g.metadata = move metadata

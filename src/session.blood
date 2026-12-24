@@ -164,6 +164,12 @@ priv fn compile_plan(move g: Graph, version: i64, ir: i64, blobs: Map<str, Vec<u
             }
         }
         let keys: Vec<str> = match n.op {
+            "ai.onnx.preview.FlexAttention" => {
+                let labels: Vec<str> = []
+                if attr(n, "score_mod").is_some() { labels.push("score_mod"); n.score_mod = true }
+                if attr(n, "prob_mod").is_some() { labels.push("prob_mod") }
+                labels
+            },
             "If" => ["then_branch", "else_branch"],
             "Loop" | "Scan" | "SequenceMap" => ["body"],
             _ => [],

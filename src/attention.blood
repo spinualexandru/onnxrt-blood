@@ -57,7 +57,7 @@ priv fn attention(n: Node, a: Vec<view Tensor>) -> Vec<Tensor> fails { Error } {
     let k = heads(a[1], int_attr(n, "kv_num_heads", 0))?
     let v = heads(a[2], int_attr(n, "kv_num_heads", 0))?
     same_type(a[0], a[1])?
-    same_type(a[0], a[2])?
+    // Values and their cache may use a different floating-point type.
     if q.batch != k.batch || k.batch != v.batch || k.length != v.length || k.width != q.width ||
         k.heads != v.heads || q.heads % k.heads != 0 || q.packed != k.packed || k.packed != v.packed {
         fail problem("incompatible query, key and value shapes")
@@ -73,6 +73,9 @@ priv fn attention(n: Node, a: Vec<view Tensor>) -> Vec<Tensor> fails { Error } {
     let causal = int_attr(n, "is_causal", 0) != 0
     let cap = float_attr(n, "softcap", 0.0)
     let mode = int_attr(n, "qk_matmul_output_mode", 0)
+    if mode < 0 || mode > 3 { fail problem("invalid qk_matmul_output_mode") }
+    let precision = DType.from_code(int_attr(n, "softmax_precision", 11))?
+    if !(precision is .Float16 | .BFloat16 | .Float | .Double) { fail problem("unsupported softmax precision") }
     let scores_shape: Vec<u64> = [q.batch, q.heads, q.length, len]
     let save = n.targets.len() > 3 && n.targets[3] != 0
     let scores = if save { zeros(a[0].dtype, scores_shape.clone())? } else { Tensor {} }
@@ -80,7 +83,7 @@ priv fn attention(n: Node, a: Vec<view Tensor>) -> Vec<Tensor> fails { Error } {
     let mask_len = len
     if present(n, 3) {
         let mask = a[3]
-        if !(mask.dtype is .Bool) { require_float(mask)? }
+        if mask.dtype is .String { fail problem("expected a boolean or numeric mask") }
         let target = scores_shape.clone()
         if !mask.dims.is_empty() {
             let last = mask.dims[mask.dims.len() - 1]
@@ -110,23 +113,26 @@ priv fn attention(n: Node, a: Vec<view Tensor>) -> Vec<Tensor> fails { Error } {
             let dot: f64 = 0.0
             for z in 0..q.width { dot += a[0].f[query + z] * keys.f[src + z] }
             let raw = dot * scale
-            let score = raw
+            // Apply the soft cap to logits before masking. Capping -infinity
+            // would give a masked token nonzero probability.
+            let capped = if cap > 0.0 { cap * (raw / cap).tanh() } else { raw }
+            let score = capped
             if (causal && j > old + pos) || j >= mask_len || (present(n, 6) && j.to_i64() >= a[6].i[b]) {
                 score = std.f64.NEG_INFINITY
             } else if present(n, 3) {
                 let p = b * mask_steps[0] + h * mask_steps[1] + pos * mask_steps[2] + j * mask_steps[3]
                 if a[3].dtype is .Bool {
                     if !truth(a[3], p) { score = std.f64.NEG_INFINITY }
-                } else { score += a[3].f[p] }
+                } else { score += as_float(a[3], p) }
             }
-            row[j] = if cap > 0.0 { cap * (score / cap).tanh() } else { score }
-            if save {
+            row[j] = narrow_float(precision, score)
+            if save && mode != 3 {
                 // ORT exposes the lowest finite float in the optional biased
                 // QK output at causal mask positions. Keep -inf for softmax.
                 let biased = if causal && j > old + pos && a[0].dtype is .Float {
                     -std.f32.MAX.to_f64()
                 } else { score }
-                scores.f[line * len + j] = if mode == 0 { raw } else if mode == 1 { biased } else { row[j] }
+                scores.f[line * len + j] = if mode == 0 { raw } else if mode == 1 { capped } else { biased }
             }
             peak = std.f64.max(peak, row[j])
         }
@@ -138,7 +144,7 @@ priv fn attention(n: Node, a: Vec<view Tensor>) -> Vec<Tensor> fails { Error } {
         }
         let dst = head_start(output, b, h, pos)
         for j in 0..len {
-            let prob = row[j] / sum
+            let prob = narrow_float(precision, row[j] / sum)
             if save && mode == 3 { scores.f[line * len + j] = prob }
             let src = (group * len + j) * v.width
             for z in 0..v.width { y.f[dst + z] += prob * values.f[src + z] }

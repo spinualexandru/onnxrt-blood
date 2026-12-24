@@ -1,7 +1,17 @@
 namespace onnxrt
 
-priv fn range_tensor(a: Vec<view Tensor>) -> Tensor fails { Error } {
+priv fn bit_cast(n: Node, x: Tensor) -> Tensor fails { Error } {
+    let dst = DType.from_code(int_attr(n, "to", 0))?
+    if dst is .Undefined | .String || x.dtype is .String || packing(x.dtype) != packing(dst) ||
+        (packing(dst) == 1 && byte_width(x.dtype) != byte_width(dst)) {
+        fail problem("BitCast requires equal-width fixed-size types")
+    }
+    Tensor.from_raw_data(dst, x.dims.clone(), x.raw_data()?)?
+}
+
+priv fn range_tensor(n: Node, a: Vec<view Tensor>) -> Tensor fails { Error } {
     let x = a[0]
+    if x.dtype is .Bool | .String { fail problem("expected numeric Range inputs") }
     for j in 0..3 {
         same_type(x, a[j])?
         if a[j].len() != 1 { fail problem("Range inputs must be scalar") }
@@ -13,7 +23,12 @@ priv fn range_tensor(a: Vec<view Tensor>) -> Tensor fails { Error } {
         let length = ((a[1].f[0] - start) / step).ceil()
         if !length.is_finite() || length > MAX_ELEMENTS.to_f64() { fail problem("invalid Range size") }
         let y = zeros(x.dtype, [std.f64.max(0.0, length).to_u64()])?
-        for j in 0..y.len() { y.f[j] = start + step * j.to_f64() }
+        let precision = if n.version >= 27 && x.dtype is .Float16 | .BFloat16 { int_attr(n, "stash_type", 1) } else { 11 }
+        if precision != 1 && precision != 11 { fail problem("Range stash_type must be FLOAT or DOUBLE") }
+        for j in 0..y.len() {
+            y.f[j] = if precision == 1 { (start.to_f32() + step.to_f32() * j.to_f32()).to_f64() }
+                else { start + step * j.to_f64() }
+        }
         return y
     }
     let start = x.i[0]
@@ -30,8 +45,10 @@ priv fn range_tensor(a: Vec<view Tensor>) -> Tensor fails { Error } {
     y
 }
 
-priv fn cum_sum(n: Node, x: Tensor, ax: Tensor) -> Tensor fails { Error } {
+priv fn cumulative(n: Node, x: Tensor, ax: Tensor) -> Tensor fails { Error } {
+    if x.dtype is .String | .Bool { fail problem("expected numeric input") }
     let axis = axis_index(scalar_int(ax)?, x.dims.len())?
+    let multiply = n.op == "CumProd"
     let reverse = int_attr(n, "reverse", 0) != 0
     let exclusive = int_attr(n, "exclusive", 0) != 0
     let width = x.dims[axis]
@@ -40,16 +57,16 @@ priv fn cum_sum(n: Node, x: Tensor, ax: Tensor) -> Tensor fails { Error } {
     if width == 0 { return y }
     for j in 0..x.len() / width {
         let start = (j / inner) * inner * width + j % inner
-        let acc: f64 = 0.0
-        let sum: i64 = 0
+        let acc: f64 = if multiply { 1.0 } else { 0.0 }
+        let sum: i64 = if multiply { 1 } else { 0 }
         for k in 0..width {
             let at = start + (if reverse { width - 1 - k } else { k }) * inner
             if x.dtype.is_float() {
-                let v = acc + x.f[at]
+                let v = if multiply { narrow_float(x.dtype, acc * x.f[at]) } else { acc + x.f[at] }
                 y.f[at] = if exclusive { acc } else { v }
                 acc = v
             } else {
-                let v = narrow_int(x.dtype, sum.wrapping_add(x.i[at]))
+                let v = narrow_int(x.dtype, if multiply { sum.wrapping_mul(x.i[at]) } else { sum.wrapping_add(x.i[at]) })
                 y.i[at] = if exclusive { sum } else { v }
                 sum = v
             }

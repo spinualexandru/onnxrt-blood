@@ -69,6 +69,19 @@ Use the shape and preprocessing your model expects. The model determines the ele
 
 For external weights, the name before `=` must match the model's `external_data.location`. Supply each file explicitly. The runtime never opens a path taken from the model.
 
+## Continue a stream
+
+The [streaming example](examples/stream.onnx) sums the last three rows of each column. It starts with two rows of zeros. Save the first chunk's history, then pass it to the next call. Here the two chunks contain the same data.
+
+```sh
+./build/onnxrt run examples/stream.onnx --fetch next_history --out build/stream \
+  features=examples/features.json
+./build/onnxrt run examples/stream.onnx --fetch rolling_sum \
+  features=examples/features.json history=build/stream/output_0.pb
+```
+
+The second chunk produces the rows `[2, 2, 1]` and `[1, 4, -1]`. Omit `history` to start a new stream. For your own model, use `inspect` to find which inputs and outputs carry state.
+
 ## Train a model
 
 Use an ONNX file that includes a training algorithm (`TrainingInfoProto`). The included [regression model](examples/regression.onnx) learns to predict `1` and `-2` from the two example rows.
@@ -98,7 +111,7 @@ blood run onnxrt.example.main
 
 ## Will my model work?
 
-The runtime recognizes **255 operator names** across standard ONNX, ONNX-ML, preview training and two Microsoft domains. Tested networks include MNIST, MobileNetV2 and SqueezeNet, including INT8 versions of MNIST and MobileNetV2. The [compatibility guide](docs/OPERATORS.md) covers supported formats, data types, text and image processing, control flow and training limits.
+The runtime recognizes **260 operator names** across standard ONNX, ONNX-ML, preview attention, preview training and two Microsoft domains. It accepts default opsets 6 through 27. Tested networks include MNIST, MobileNetV2 and SqueezeNet, including INT8 versions of MNIST and MobileNetV2. The [compatibility guide](docs/OPERATORS.md) covers supported formats, data types, text and image processing, control flow and training limits.
 
 This independent port implements part of Microsoft's ONNX Runtime. Operator versions, attributes and data types affect compatibility. The CPU uses one worker by default. The optional Vulkan build accelerates 12 float32 operations and calls the CPU for other supported operations. Use trusted models, check the [memory and size limits](docs/OPERATORS.md#resource-limits) and compare sample predictions before relying on a new model.
 

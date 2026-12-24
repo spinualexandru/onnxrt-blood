@@ -114,6 +114,7 @@ priv fn lp_norm(n: Node, x: Tensor) -> Tensor fails { Error } {
             let v = x.f[start + k * inner]
             norm += if p == 1 { v.abs() } else { v * v }
         }
+        if norm == 0.0 { continue }
         if p == 2 { norm = norm.sqrt() }
         for k in 0..width { y.f[start + k * inner] = x.f[start + k * inner] / norm }
     }

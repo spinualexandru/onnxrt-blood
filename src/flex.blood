@@ -1,0 +1,70 @@
+/// FlexAttention modifiers are ordinary subgraphs. They receive the entire
+/// score or probability tensor so reductions can span more than one row.
+namespace onnxrt
+
+priv fn modify_attention(n: Node, a: Vec<view Tensor>, body: InferenceSession, move x: Tensor,
+                         mut streams: Streams) -> Tensor needs { ExecutionProvider, TraceClock, CpuSchedule } fails { Error } {
+    let shape = x.dims.clone()
+    let dtype = x.dtype
+    let values = invoke(n, a, body, [move x], mut streams)?
+    if values.len() != 1 || values[0].dims != shape { fail problem("attention modifier changed shape") }
+    let y = values.pop() ?? Tensor {}
+    require_float(y)?
+    if y.dtype == dtype { move y } else { cast_tensor(y, dtype)? }
+}
+
+priv fn flex_attention(n: Node, a: Vec<view Tensor>, mut streams: Streams) -> Tensor needs { ExecutionProvider, TraceClock, CpuSchedule } fails { Error } {
+    let q = heads(a[0], 0)?
+    let k = heads(a[1], 0)?
+    let v = heads(a[2], 0)?
+    same_type(a[0], a[1])?
+    same_type(a[0], a[2])?
+    if q.batch != k.batch || k.batch != v.batch || q.width != k.width || k.heads != v.heads ||
+        k.length != v.length || q.heads % k.heads != 0 { fail problem("incompatible FlexAttention dimensions") }
+    let dtype = a[0].dtype
+    let precision = DType.from_code(int_attr(n, "softmax_precision", if dtype is .Double { 11 } else { 1 }))?
+    if !(precision is .Float | .Double | .Float16 | .BFloat16) { fail problem("unsupported softmax precision") }
+    let scale = float_attr(n, "scale", 1.0 / q.width.to_f64().sqrt())
+    let factor = narrow_float(dtype, scale.to_f32().sqrt().to_f64())
+    let group = q.heads / k.heads
+    let scores = zeros(precision, [q.batch, q.heads, q.length, k.length])?
+    for row in 0..q.batch * q.heads * q.length {
+        let b = row / q.length / q.heads
+        let h = row / q.length % q.heads
+        let pos = head_start(q, b, h, row % q.length)
+        for t in 0..k.length {
+            let key = head_start(k, b, h / group, t)
+            let dot: f64 = 0.0
+            for i in 0..q.width {
+                let left = narrow_float(dtype, a[0].f[pos + i] * factor)
+                let right = narrow_float(dtype, a[1].f[key + i] * factor)
+                dot += left * right
+            }
+            scores.f[row * k.length + t] = narrow_float(precision, narrow_float(dtype, dot))
+        }
+    }
+    let next: u64 = 0
+    if n.score_mod {
+        scores = modify_attention(n, a, n.bodies[0], move scores, mut streams)?
+        next += 1
+    }
+    let probabilities = softmax(Node { op: "Softmax", version: 13 }, scores)?
+    finalize_value(mut probabilities)
+    if n.bodies.len() > next {
+        probabilities = modify_attention(n, a, n.bodies[next], move probabilities, mut streams)?
+    }
+    let y = zeros(dtype, [q.batch, q.heads, q.length, v.width])?
+    for row in 0..y.len() / v.width {
+        let b = row / q.length / q.heads
+        let h = row / q.length % q.heads / group
+        for t in 0..k.length {
+            let start = head_start(v, b, h, t)
+            let weight = probabilities.f[row * k.length + t]
+            for i in 0..v.width {
+                y.f[row * v.width + i] += weight * narrow_float(precision, a[2].f[start + i])
+            }
+        }
+    }
+    finalize_value(mut y)
+    y
+}

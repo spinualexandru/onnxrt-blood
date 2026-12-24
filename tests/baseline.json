@@ -1,6 +1,6 @@
 {
-  "total": 1793,
-  "direct_matches": 1525,
+  "total": 1905,
+  "direct_matches": 1636,
   "rejected": [],
   "matches_ort_only": [
     "node/test_attention_4d_with_past_and_present_qk_matmul_bias_3d_mask_causal/test_data_set_0",
@@ -8,10 +8,6 @@
     "node/test_averagepool_2d_ceil_last_window_starts_on_pad/test_data_set_0",
     "node/test_gridsample_bicubic/test_data_set_0",
     "node/test_maxunpool_export_with_output_shape/test_data_set_0",
-    "node/test_qlinearmatmul_2D_int8_float16/test_data_set_0",
-    "node/test_qlinearmatmul_2D_int8_float32/test_data_set_0",
-    "node/test_qlinearmatmul_3D_int8_float16/test_data_set_0",
-    "node/test_qlinearmatmul_3D_int8_float32/test_data_set_0",
     "node/test_resize_downsample_scales_cubic_align_corners/test_data_set_0",
     "node/test_resize_downsample_scales_linear_align_corners/test_data_set_0"
   ],
@@ -21,7 +17,11 @@
     "node/test_dft_axis_opset19/test_data_set_0",
     "node/test_dft_inverse/test_data_set_0",
     "node/test_dft_inverse_opset19/test_data_set_0",
+    "node/test_dft_irfft/test_data_set_0",
+    "node/test_dft_irfft_opset19/test_data_set_0",
     "node/test_dft_opset19/test_data_set_0",
+    "node/test_dft_rfft/test_data_set_0",
+    "node/test_dft_rfft_opset19/test_data_set_0",
     "node/test_stft/test_data_set_0",
     "node/test_stft_with_window/test_data_set_0",
     "node/test_training_dropout/test_data_set_0",
@@ -30,7 +30,6 @@
     "node/test_training_dropout_mask/test_data_set_0"
   ],
   "matches_evaluator_only": [
-    "node/test_adam_multiple/test_data_set_0",
     "node/test_bernoulli_seed/test_data_set_0",
     "node/test_bernoulli_seed_expanded/test_data_set_0",
     "node/test_roialign_aligned_false/test_data_set_0",

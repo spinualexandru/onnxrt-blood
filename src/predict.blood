@@ -1,21 +1,22 @@
 namespace onnxrt
 
+// ONNX-ML's CPU reference uses the Winitzki inverse-erf approximation.
+priv fn probit(p: f64) -> f64 {
+    if p == 0.0 { return std.f64.NEG_INFINITY }
+    if p == 1.0 { return std.f64.INFINITY }
+    if p < 0.0 || p > 1.0 { return std.f64.NAN }
+    let x = 2.0 * p - 1.0
+    let l = (1.0 - x * x).ln()
+    let t = 2.0 / (3.141592653589793 * 0.147) + l / 2.0
+    let y = (2.0 * ((t * t - l / 0.147).sqrt() - t)).sqrt()
+    if x < 0.0 { -y } else { y }
+}
+
 priv fn score_transform(mut y: Tensor, mode: str) fails { Error } {
     if mode == "NONE" { return }
     if mode == "LOGISTIC" { for v in mut y.f { v = sigmoid(v) }; return }
     if mode == "PROBIT" {
-        for v in mut y.f {
-            if v < 0.0 || v > 1.0 { fail problem("PROBIT expects probabilities") }
-            if v == 0.0 { v = std.f64.NEG_INFINITY; continue }
-            if v == 1.0 { v = std.f64.INFINITY; continue }
-            let l: f64 = -40.0
-            let r: f64 = 40.0
-            for _ in 0..65 {
-                let t = (l + r) / 2.0
-                if 0.5 * (-t / 1.4142135623730951).erfc() < v { l = t } else { r = t }
-            }
-            v = (l + r) / 2.0
-        }
+        for v in mut y.f { v = probit(v) }
         return
     }
     if mode != "SOFTMAX" && mode != "SOFTMAX_ZERO" { fail problem("unsupported post-transform '$mode'") }

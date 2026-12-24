@@ -233,7 +233,7 @@ priv fn ort_model(d: [u8]) -> (Graph, i64, i64, Catalog) fails { Error } {
         catalog.versions.insert(domain, version)
     }
     let version = catalog.versions.get("") ?? 0
-    if version != 0 && (version < 6 || version > 25) { fail problem("unsupported ORT opset $version") }
+    if version != 0 && (version < 6 || version > 27) { fail problem("unsupported ORT opset $version") }
     let g = ort_graph(d, fb_ref(d, model, 7)?, 0)?
     g.metadata = ModelMetadata {
         producer: fb_text(d, model, 2)?, producer_version: fb_text(d, model, 3)?,

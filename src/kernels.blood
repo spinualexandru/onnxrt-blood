@@ -52,7 +52,10 @@ priv enum Kernel {
     Pad
     OneHot
     Diagonal
-    CumSum
+    Cumulative
+    BitCast
+    Stateful
+    Flex
     Range
     Compress
     Top
@@ -184,7 +187,11 @@ priv fn signature(op: str) -> (Kernel, u64, u64, u64) fails { Error } {
         "OneHot" => (.OneHot, 3, 3, 1),
         "EyeLike" => (.Diagonal, 1, 1, 1),
         "Trilu" => (.Diagonal, 1, 2, 1),
-        "CumSum" => (.CumSum, 2, 2, 1),
+        "CumSum" | "CumProd" => (.Cumulative, 2, 2, 1),
+        "BitCast" => (.BitCast, 1, 1, 1),
+        "CausalConvWithState" => (.Stateful, 2, 4, 2),
+        "LinearAttention" => (.Stateful, 3, 6, 2),
+        "ai.onnx.preview.FlexAttention" => (.Flex, 3, 3, 1),
         "Range" => (.Range, 3, 3, 1),
         "Compress" => (.Compress, 2, 2, 1),
         "TopK" => (.Top, 1, 2, 2),
@@ -266,7 +273,9 @@ priv fn validate_node(n: Node) -> Kernel fails { Error } {
         for id in n.targets { if id != 0 { any = true } }
         if !any { fail problem("recurrent node has no named outputs") }
     }
-    if kind is .Top && n.targets.len() != 2 { fail problem("TopK requires two outputs") }
+    if kind is .Top | .Stateful && (n.targets.len() != 2 || n.targets[1] == 0) {
+        fail problem("${n.op} requires two outputs")
+    }
     if n.op == "Unsqueeze" && !present(n, 1) && attr(n, "axes").is_none() {
         fail problem("Unsqueeze requires axes")
     }
@@ -277,10 +286,10 @@ priv fn validate_node(n: Node) -> Kernel fails { Error } {
 }
 
 priv fn dispatch(n: Node, a: Vec<view Tensor>, mut streams: Streams) -> Vec<Tensor> needs { ExecutionProvider, TraceClock, CpuSchedule } fails { Error } {
-    if !(n.kernel is .MLFeatures | .Call | .Container | .Identity | .LoopBody | .ScanBody | .IfBranch) {
+    if !(n.kernel is .MLFeatures | .Flex | .Call | .Container | .Identity | .LoopBody | .ScanBody | .IfBranch) {
         for j in 0..n.sources.len() {
             if !(a[j].kind is .Dense) { fail problem("expected dense tensor at input $j") }
-            if a[j].dtype.is_complex() && !(n.kernel is .Shape | .Reshape | .Transpose | .Slice | .Concat |
+            if a[j].dtype.is_complex() && !(n.kernel is .BitCast | .Shape | .Reshape | .Transpose | .Slice | .Concat |
                 .Split | .Expand | .Where | .Gather | .Reverse | .Compress | .Space) {
                 fail problem("unsupported complex operand at input $j")
             }
@@ -337,8 +346,11 @@ priv fn dispatch(n: Node, a: Vec<view Tensor>, mut streams: Streams) -> Vec<Tens
         .Pad => [pad(n, a)?],
         .OneHot => [one_hot(n, a)?],
         .Diagonal => [diagonal(n, a)?],
-        .CumSum => [cum_sum(n, a[0], a[1])?],
-        .Range => [range_tensor(a)?],
+        .Cumulative => [cumulative(n, a[0], a[1])?],
+        .BitCast => [bit_cast(n, a[0])?],
+        .Flex => [flex_attention(n, a, mut streams)?],
+        .Stateful => if n.op == "LinearAttention" { linear_attention(n, a)? } else { causal_conv(n, a)? },
+        .Range => [range_tensor(n, a)?],
         .Compress => [compress(n, a[0], a[1])?],
         .Top => top_k(n, a)?,
         .NonZero => [nonzero(a[0])?],

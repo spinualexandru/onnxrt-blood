@@ -48,6 +48,14 @@ def main():
         assert len(json.loads(profile.read_text())) == 2
         run("run", model, "--out", path, named)
         assert {file.name for file in path.glob("*.pb")} == {"output_0.pb", "output_1.pb"}
+        stream = root / "stream.onnx"
+        saved = path / "state"
+        run("run", stream, "--fetch", "next_history", "--out", saved, named)
+        result = json.loads(run("run", stream, "--fetch", "rolling_sum", named,
+                                f"history={saved / 'output_0.pb'}"))
+        assert result["rolling_sum"]["data"] == [2, 2, 1, 1, 4, -1]
+        reset = json.loads(run("run", stream, "--fetch", "rolling_sum", named))
+        assert reset["rolling_sum"]["data"] == [1, 0, 1, 1, 2, 0]
         for data in ('{"shape":[1,2],"data":[2,3]}', '{"shape":[-1],"data":[]}',
                      '{"shape":[1,3],"data":[1]}', '{"shape":[],"data":[0]}extra', '[]'):
             bad = path / "bad.json"

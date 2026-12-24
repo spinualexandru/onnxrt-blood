@@ -60,6 +60,7 @@ priv fn forest(n: Node, x: Tensor) -> Vec<Tensor> fails { Error } {
     let targets = ints_attr(n, "${prefix}_ids")
     let weights = ml_values(n, "${prefix}_weights")
     let base = ml_values(n, "base_values")
+    let post = text_attr(n, "post_transform", "NONE")
     let binary_class = classifier && width == 2
     let positive = true
     if vt.len() != weights.len() || vn.len() != vt.len() || targets.len() != vt.len() {
@@ -99,8 +100,23 @@ priv fn forest(n: Node, x: Tensor) -> Vec<Tensor> fails { Error } {
             scores.f[row * width] = if positive { 1.0 - p } else { -p }
         }
     }
-    let post = text_attr(n, "post_transform", "NONE")
-    if !binary_class || (!positive && post == "LOGISTIC") || post == "PROBIT" { score_transform(mut scores, post)? }
+    if binary_class {
+        // The label uses the raw vote threshold even when the requested
+        // probability transformation would change the winning column.
+        let labels = predicted(scores, classes)?
+        if post == "LOGISTIC" {
+            for row in 0..rows { scores.f[row * width] = -scores.f[row * width + 1] }
+            score_transform(mut scores, post)?
+        } else if post == "PROBIT" {
+            // A single stored vote contributes one transformed score.
+            for row in 0..rows {
+                scores.f[row * width] = probit(scores.f[row * width + 1])
+                scores.f[row * width + 1] = 0.0
+            }
+        }
+        return [move labels, move scores]
+    }
+    score_transform(mut scores, post)?
     if classifier { return [predicted(scores, classes)?, move scores] }
     [move scores]
 }
