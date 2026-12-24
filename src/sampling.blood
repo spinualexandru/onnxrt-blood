@@ -1,0 +1,141 @@
+namespace onnxrt
+
+// RoIAlign clamps coordinates in a one-pixel border. DeformConv instead
+// interpolates with zeros beyond the image. Max mode takes the largest
+// weighted sample, as in the ONNX reference implementation.
+priv fn bilinear(x: Tensor, base: u64, row: f64, col: f64, border: bool, maximum: bool) -> f64 fails { Error } {
+    let h = x.dims[2]
+    let w = x.dims[3]
+    if !row.is_finite() || !col.is_finite() { fail problem("nonfinite sampling coordinate") }
+    if row < -1.0 || col < -1.0 || row > h.to_f64() || col > w.to_f64() { return 0.0 }
+    let y = if border { row.clamp(0.0, (h - 1).to_f64()) } else { row }
+    let z = if border { col.clamp(0.0, (w - 1).to_f64()) } else { col }
+    let y0 = y.floor().to_i64()
+    let x0 = z.floor().to_i64()
+    let value = if maximum { std.f64.NEG_INFINITY } else { 0.0 }
+    for i in y0..y0 + 2 {
+        for j in x0..x0 + 2 {
+            let v: f64 = 0.0
+            if i >= 0 && j >= 0 && i < h.to_i64() && j < w.to_i64() {
+                let weight = (1.0 - (i.to_f64() - y).abs()) * (1.0 - (j.to_f64() - z).abs())
+                v = x.f[base + i.to_u64() * w + j.to_u64()] * weight
+            }
+            if maximum { value = value.max(v) } else { value += v }
+        }
+    }
+    value
+}
+
+priv fn roi_align(n: Node, a: Vec<view Tensor>) -> Tensor fails { Error } {
+    let x = a[0]
+    let boxes = a[1]
+    require_float(x)?
+    same_type(x, boxes)?
+    require_indices(a[2])?
+    if x.dims.len() != 4 || x.dims[2] == 0 || x.dims[3] == 0 || boxes.dims.len() != 2 ||
+        boxes.dims[1] != 4 || a[2].dims.len() != 1 || a[2].len() != boxes.dims[0] {
+        fail problem("expected NCHW features, four coordinates and a batch index per region")
+    }
+    let height = int_attr(n, "output_height", 1)
+    let width = int_attr(n, "output_width", 1)
+    let ratio = int_attr(n, "sampling_ratio", 0)
+    let scale = float_attr(n, "spatial_scale", 1.0)
+    if height <= 0 || width <= 0 || ratio < 0 || ratio > MAX_ELEMENTS.to_i64() || !scale.is_finite() || scale <= 0.0 {
+        fail problem("invalid RoIAlign dimensions or sampling parameters")
+    }
+    let coord = text_attr(n, "coordinate_transformation_mode", if n.version < 16 { "output_half_pixel" } else { "half_pixel" })
+    let shift: f64 = match coord {
+        "half_pixel" => 0.5, "output_half_pixel" => 0.0,
+        _ => fail problem("unknown RoIAlign coordinate mode"),
+    }
+    let maximum = match text_attr(n, "mode", "avg") {
+        "avg" => false, "max" => true,
+        _ => fail problem("unknown RoIAlign pooling mode"),
+    }
+    let h = height.to_u64()
+    let w = width.to_u64()
+    let y = zeros(x.dtype, [boxes.dims[0], x.dims[1], h, w])?
+    for r in 0..boxes.dims[0] {
+        let b = a[2].i[r]
+        if b < 0 || b.to_u64() >= x.dims[0] { fail problem("region batch index out of bounds") }
+        let left = boxes.f[r * 4] * scale - shift
+        let top = boxes.f[r * 4 + 1] * scale - shift
+        let dx = boxes.f[r * 4 + 2] * scale - shift - left
+        let dy = boxes.f[r * 4 + 3] * scale - shift - top
+        if !dx.is_finite() || !dy.is_finite() || dx < 0.0 || dy < 0.0 ||
+            dx > MAX_ELEMENTS.to_f64() || dy > MAX_ELEMENTS.to_f64() { fail problem("invalid region bounds") }
+        let min_size: f64 = if shift == 0.0 { 1.0 } else { 0.0 }
+        let bw = dx.max(min_size) / w.to_f64()
+        let bh = dy.max(min_size) / h.to_f64()
+        let nx = if ratio == 0 { bw.ceil().to_u64() } else { ratio.to_u64() }
+        let ny = if ratio == 0 { bh.ceil().to_u64() } else { ratio.to_u64() }
+        if nx == 0 || ny == 0 { continue }
+        if nx * ny > MAX_ELEMENTS { fail problem("RoIAlign sampling grid too large") }
+        for c in 0..x.dims[1] {
+            let base = (b.to_u64() * x.dims[1] + c) * x.dims[2] * x.dims[3]
+            for j in 0..h * w {
+                let best = if maximum { std.f64.NEG_INFINITY } else { 0.0 }
+                for v in 0..ny {
+                    let row = top + ((j / w).to_f64() + (v.to_f64() + 0.5) / ny.to_f64()) * bh
+                    for u in 0..nx {
+                        let col = left + ((j % w).to_f64() + (u.to_f64() + 0.5) / nx.to_f64()) * bw
+                        let sample = bilinear(x, base, row, col, true, maximum)?
+                        if maximum { best = best.max(sample) } else { best += sample }
+                    }
+                }
+                y.f[(r * x.dims[1] + c) * h * w + j] = if maximum { best } else { best / (nx * ny).to_f64() }
+            }
+        }
+    }
+    y
+}
+
+// Offsets are grouped by input channel independently of convolution groups.
+// Each kernel point gets a (row, column) pair and an optional scalar mask.
+priv fn deform(n: Node, a: Vec<view Tensor>, win: Windows, cin: u64, cout: u64) -> Tensor fails { Error } {
+    let x = a[0]
+    let w = a[1]
+    let delta = a[2]
+    let groups = int_attr(n, "offset_group", 1)
+    if win.dims.len() != 2 || groups <= 0 || groups > x.dims[1].to_i64() || x.dims[1] % groups.to_u64() != 0 {
+        fail problem("DeformConv requires two spatial axes and valid offset groups")
+    }
+    same_type(x, delta)?
+    let partitions = groups.to_u64()
+    let h = win.dims[0]
+    let width = win.dims[1]
+    let shape: Vec<u64> = [x.dims[0], partitions * win.width * 2, h, width]
+    if delta.dims != shape { fail problem("invalid deformable offsets") }
+    if present(n, 4) {
+        same_type(x, a[4])?
+        shape[1] /= 2
+        if a[4].dims != shape { fail problem("invalid deformable mask") }
+    }
+    let stride = spatial_attr(n, "strides", 2, 1, 1)?
+    let dilation = spatial_attr(n, "dilations", 2, 1, 1)?
+    let pads = spatial_attr(n, "pads", 4, 0, 0)?
+    let y = zeros(x.dtype, [x.dims[0], w.dims[0], h, width])?
+    for dst in 0..y.len() {
+        let b = dst / win.size / w.dims[0]
+        let f = dst / win.size % w.dims[0]
+        let j = dst % win.size
+        let row = (j / width).to_i64() * stride[0] - pads[0]
+        let col = (j % width).to_i64() * stride[1] - pads[1]
+        let sum = if present(n, 3) { a[3].f[f] } else { 0.0 }
+        for c in 0..cin {
+            let channel = f / cout * cin + c
+            let src = (b * x.dims[1] + channel) * x.dims[2] * x.dims[3]
+            let group = b * partitions + channel / (x.dims[1] / partitions)
+            for k in 0..win.width {
+                let tap = group * win.width + k
+                let pos = tap * 2 * win.size + j
+                let u = (row + (k / w.dims[3]).to_i64() * dilation[0]).to_f64() + delta.f[pos]
+                let v = (col + (k % w.dims[3]).to_i64() * dilation[1]).to_f64() + delta.f[pos + win.size]
+                let mask = if present(n, 4) { a[4].f[tap * win.size + j] } else { 1.0 }
+                sum += bilinear(x, src, u, v, false, false)? * w.f[(f * cin + c) * win.width + k] * mask
+            }
+        }
+        y.f[dst] = sum
+    }
+    y
+}

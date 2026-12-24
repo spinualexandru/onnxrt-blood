@@ -1,0 +1,162 @@
+namespace onnxrt
+
+priv fn range_tensor(a: Vec<view Tensor>) -> Tensor fails { Error } {
+    let x = a[0]
+    for j in 0..3 {
+        same_type(x, a[j])?
+        if a[j].len() != 1 { fail problem("Range inputs must be scalar") }
+    }
+    if x.dtype.is_float() {
+        let start = x.f[0]
+        let step = a[2].f[0]
+        if step == 0.0 { fail problem("zero Range step") }
+        let length = ((a[1].f[0] - start) / step).ceil()
+        if !length.is_finite() || length > MAX_ELEMENTS.to_f64() { fail problem("invalid Range size") }
+        let y = zeros(x.dtype, [std.f64.max(0.0, length).to_u64()])?
+        for j in 0..y.len() { y.f[j] = start + step * j.to_f64() }
+        return y
+    }
+    let start = x.i[0]
+    let end = a[1].i[0]
+    let step = a[2].i[0]
+    if step == 0 { fail problem("zero Range step") }
+    let length: u64 = 0
+    if (step > 0 && end > start) || (step < 0 && end < start) {
+        let distance = if step > 0 { end.wrapping_sub(start) } else { start.wrapping_sub(end) }
+        length = 1 + (distance.cast_unsigned() - 1) / step.unsigned_abs()
+    }
+    let y = zeros(x.dtype, [length])?
+    for j in 0..length { y.i[j] = start.wrapping_add(step.wrapping_mul(j.to_i64())) }
+    y
+}
+
+priv fn cum_sum(n: Node, x: Tensor, ax: Tensor) -> Tensor fails { Error } {
+    let axis = axis_index(scalar_int(ax)?, x.dims.len())?
+    let reverse = int_attr(n, "reverse", 0) != 0
+    let exclusive = int_attr(n, "exclusive", 0) != 0
+    let width = x.dims[axis]
+    let inner = product(x.dims.view_of()[axis + 1..x.dims.len()])
+    let y = zeros(x.dtype, x.dims.clone())?
+    if width == 0 { return y }
+    for j in 0..x.len() / width {
+        let start = (j / inner) * inner * width + j % inner
+        let acc: f64 = 0.0
+        let sum: i64 = 0
+        for k in 0..width {
+            let at = start + (if reverse { width - 1 - k } else { k }) * inner
+            if x.dtype.is_float() {
+                let v = acc + x.f[at]
+                y.f[at] = if exclusive { acc } else { v }
+                acc = v
+            } else {
+                let v = narrow_int(x.dtype, sum.wrapping_add(x.i[at]))
+                y.i[at] = if exclusive { sum } else { v }
+                sum = v
+            }
+        }
+    }
+    y
+}
+
+priv fn diagonal(n: Node, a: Vec<view Tensor>) -> Tensor fails { Error } {
+    let x = a[0]
+    let rank = x.dims.len()
+    let eye = n.op == "EyeLike"
+    if rank < 2 || (eye && rank != 2) { fail problem("expected a matrix") }
+    let k = if present(n, 1) { scalar_int(a[1])? } else { int_attr(n, "k", 0) }
+    let upper = int_attr(n, "upper", 1) != 0
+    let dtype = if eye { DType.from_code(int_attr(n, "dtype", x.dtype.code()))? } else { x.dtype }
+    let y = zeros(dtype, x.dims.clone())?
+    let cols = x.dims[rank - 1]
+    let rows = x.dims[rank - 2]
+    for j in 0..y.len() {
+        let delta = (j % cols).to_i64() - (j / cols % rows).to_i64()
+        if eye {
+            if delta == k {
+                if dtype.is_float() { y.f[j] = 1.0 } else { y.i[j] = 1 }
+            }
+        } else if (upper && delta >= k) || (!upper && delta <= k) { copy_at(mut y, j, x, j) }
+    }
+    y
+}
+
+priv fn one_hot(n: Node, a: Vec<view Tensor>) -> Tensor fails { Error } {
+    let x = a[0]
+    let axis = axis_index(int_attr(n, "axis", -1), x.dims.len() + 1)?
+    if a[1].len() != 1 || a[2].len() != 2 { fail problem("expected scalar depth and two values") }
+    let depth = as_float(a[1], 0)
+    if !depth.is_finite() || depth < 1.0 || depth > MAX_ELEMENTS.to_f64() { fail problem("invalid depth") }
+    let width = depth.to_u64()
+    let shape = x.dims.slice(0, axis)
+    shape.push(width)
+    for k in axis..x.dims.len() { shape.push(x.dims[k]) }
+    let inner = product(x.dims.view_of()[axis..x.dims.len()])
+    let y = zeros(a[2].dtype, move shape)?
+    for j in 0..y.len() {
+        let pos = j / inner / width * inner + j % inner
+        let label = as_float(x, pos).trunc()
+        let c = (j / inner % width).to_f64()
+        let on = label == c || label == c - width.to_f64()
+        copy_at(mut y, j, a[2], if on { 1 } else { 0 })
+    }
+    y
+}
+
+priv fn pad(n: Node, a: Vec<view Tensor>) -> Tensor fails { Error } {
+    let x = a[0]
+    let rank = x.dims.len()
+    let center = n.op == "CenterCropPad"
+    let axes = if center { ints_attr(n, "axes") } else { axes_input(n, a, 3, "axes")? }
+    if axes.is_empty() { for j in 0..rank { axes.push(j.to_i64()) } }
+    axes_mask(axes, rank)?
+    let pads = axes_input(n, a, 1, "pads")?
+    if pads.len() != axes.len() * (if center { 1 } else { 2 }) { fail problem("invalid pad lengths") }
+    for p in pads {
+        if p.unsigned_abs() > MAX_ELEMENTS { fail problem("padding exceeds element limit") }
+    }
+    let mode = text_attr(n, "mode", "constant")
+    let shape = x.dims.clone()
+    let starts = Vec.filled<i64>(rank, 0)
+    for j in 0..axes.len() {
+        let axis = axis_index(axes[j], rank)?
+        let d = x.dims[axis].to_i64()
+        let size = if center { pads[j] } else { d + pads[j] + pads[j + axes.len()] }
+        if size < 0 { fail problem("negative padded dimension") }
+        starts[axis] = if center { (size - d) / 2 } else { pads[j] }
+        shape[axis] = size.to_u64()
+    }
+    if present(n, 2) {
+        same_type(x, a[2])?
+        if a[2].len() != 1 { fail problem("padding value must be scalar") }
+    }
+    let src = strides(x.dims)
+    let dst = strides(shape)
+    let y = zeros(x.dtype, shape.clone())?
+    let fill = float_attr(n, "value", 0.0)
+    for j in 0..y.len() {
+        let outside = false
+        let pos: u64 = 0
+        for k in 0..rank {
+            let d = x.dims[k].to_i64()
+            let v = (j / dst[k] % shape[k]).to_i64() - starts[k]
+            if v < 0 || v >= d {
+                if mode == "constant" { outside = true; break }
+                if d == 0 { fail problem("cannot extend an empty axis") }
+                if mode == "edge" { v = std.num.max(0, std.num.min(d - 1, v)) }
+                else if mode == "wrap" { v = v.rem_floor(d) }
+                else if mode == "reflect" {
+                    if d == 1 { v = 0 } else {
+                        let period = 2 * (d - 1)
+                        v = v.rem_floor(period)
+                        if v >= d { v = period - v }
+                    }
+                } else { fail problem("unsupported pad mode '$mode'") }
+            }
+            pos += v.to_u64() * src[k]
+        }
+        if !outside { copy_at(mut y, j, x, pos) }
+        else if present(n, 2) { copy_at(mut y, j, a[2], 0) }
+        else if x.dtype.is_float() { y.f[j] = fill }
+    }
+    y
+}

@@ -1,0 +1,147 @@
+namespace onnxrt
+
+priv fn quantum(t: DType, value: f64, zero: i64) -> i64 fails { Error } {
+    let v = value.round_ties_even() + zero.to_f64()
+    if v.is_nan() { fail problem("cannot quantize NaN") }
+    match t {
+        .UInt8 => v.clamp(0.0, 255.0).to_i64(),
+        .Int8 => v.clamp(-128.0, 127.0).to_i64(),
+        .UInt16 => v.clamp(0.0, 65535.0).to_i64(),
+        .Int16 => v.clamp(-32768.0, 32767.0).to_i64(),
+        .UInt4 => v.clamp(0.0, 15.0).to_i64(),
+        .Int4 => v.clamp(-8.0, 7.0).to_i64(),
+        .UInt2 => v.clamp(0.0, 3.0).to_i64(),
+        .Int2 => v.clamp(-2.0, 1.0).to_i64(),
+        _ => fail problem("unsupported quantized type $t"),
+    }
+}
+
+priv fn check_scale(scale: Tensor) fails { Error } {
+    require_float(scale)?
+    for v in scale.f {
+        if v <= 0.0 || !v.is_finite() { fail problem("quantization scale must be positive and finite") }
+    }
+}
+
+priv fn quantize(n: Node, a: Vec<view Tensor>) -> Tensor fails { Error } {
+    let x = a[0]
+    let scale = a[1]
+    let zp = a[2]
+    let dequant = n.op == "DequantizeLinear"
+    check_scale(scale)?
+    let default_type = if dequant { scale.dtype } else if present(n, 2) { zp.dtype } else { DType.UInt8 }
+    let dtype = DType.from_code(int_attr(n, "output_dtype", default_type.code()))?
+    if dequant {
+        if !dtype.is_float() || (x.dtype.is_float() && !compact(x.dtype)) { fail problem("expected integer to float dequantization") }
+    } else {
+        require_float(x)?
+        if !compact(dtype) { quantum(dtype, 0.0, 0)? }
+    }
+    if present(n, 2) {
+        let expected = if dequant { x.dtype } else { dtype }
+        if zp.dtype != expected || zp.len() != scale.len() { fail problem("invalid zero point type or size") }
+    }
+    let blocked = int_attr(n, "block_size", 0)
+    if blocked < 0 { fail problem("negative block size") }
+    let block = blocked.to_u64()
+    let inner: u64 = 1
+    let width: u64 = 1
+    let blocks: u64 = 1
+    if scale.len() != 1 || block > 0 {
+        let axis = axis_index(int_attr(n, "axis", 1), x.dims.len())?
+        width = x.dims[axis]
+        inner = product(x.dims.view_of()[axis + 1..x.dims.len()])
+        if block > 0 {
+            blocks = (width + block - 1) / block
+            let shape = x.dims.clone()
+            shape[axis] = blocks
+            if scale.dims != shape { fail problem("invalid blocked quantization scale shape") }
+        } else if scale.dims.len() != 1 || scale.len() != width {
+            fail problem("expected one scale per axis element")
+        }
+    }
+    let saturate = int_attr(n, "saturate", 1) != 0
+    let y = zeros(dtype, x.dims.clone())?
+    for j in 0..x.len() {
+        let channel = j / inner % width
+        let k = if block > 0 { (j / inner / width * blocks + channel / block) * inner + j % inner }
+            else { channel }
+        let zero = if present(n, 2) && !zp.dtype.is_float() { zp.i[k] } else { 0 }
+        if dequant { y.f[j] = (as_float(x, j) - zero.to_f64()) * scale.f[k] }
+        else if compact(dtype) { y.f[j] = float_value(dtype, float_code(dtype, x.f[j] / scale.f[k], saturate, "up")) }
+        else { y.i[j] = quantum(dtype, narrow_float(scale.dtype, x.f[j] / scale.f[k]), zero)? }
+    }
+    y
+}
+
+priv fn dynamic_quantize(x: Tensor) -> Vec<Tensor> fails { Error } {
+    require_float(x)?
+    let lo: f64 = 0.0
+    let hi: f64 = 0.0
+    for v in x.f {
+        lo = std.f64.min(lo, v)
+        hi = std.f64.max(hi, v)
+    }
+    let scale = if hi == lo { 1.0 } else { narrow_float(.Float, (hi - lo) / 255.0) }
+    let zero = quantum(.UInt8, -lo / scale, 0)?
+    let y = zeros(.UInt8, x.dims.clone())?
+    for j in 0..x.len() { y.i[j] = quantum(.UInt8, narrow_float(.Float, x.f[j] / scale), zero)? }
+    [move y, Tensor.from_floats(.Float, [], [scale])?, Tensor.from_ints(.UInt8, [], [zero])?]
+}
+
+// Reuse the spatial and batched matrix kernels on centered byte values.
+// A binary64 accumulator represents every possible byte dot product exactly
+// under this runtime's element bound. Requantize only the final result.
+priv fn centered(x: Tensor, zero: Tensor, by_filter: bool, by_column: bool) -> Tensor fails { Error } {
+    if !(x.dtype is .Int8 | .UInt8) || x.dims.is_empty() { fail problem("expected byte weights or activations") }
+    let per_filter = by_filter && zero.len() == x.dims[0]
+    let per_column = by_column && x.dims.len() >= 2 && zero.len() == x.dims[x.dims.len() - 1]
+    if !(zero.dtype is .Undefined) {
+        same_type(x, zero)?
+        if zero.len() != 1 && !per_filter && !per_column { fail problem("unsupported zero point shape") }
+    }
+    let y = zeros(.Double, x.dims.clone())?
+    for j in 0..x.len() {
+        let z = if zero.dtype is .Undefined { 0 } else if per_column { zero.i[j % zero.len()] }
+            else if per_filter { zero.i[j / (x.len() / x.dims[0])] } else { zero.i[0] }
+        y.f[j] = (x.i[j] - z).to_f64()
+    }
+    y
+}
+
+priv fn quantized_product(n: Node, a: Vec<view Tensor>) -> Tensor fails { Error } {
+    let conv = n.op == "ConvInteger" || n.op == "QLinearConv"
+    let scaled = n.op.starts_with("QLinear")
+    let x = centered(a[0], a[2], false, false)?
+    let w = if scaled { centered(a[3], a[5], conv, !conv)? } else { centered(a[1], a[3], conv, !conv)? }
+    let op = if conv { "Conv" } else { "MatMul" }
+    let step = Node { op, attrs: n.attrs.clone(), sources: [1, 2] }
+    let args: Vec<view Tensor> = []
+    let left: view Tensor = x
+    let right: view Tensor = w
+    args.push(move left)
+    args.push(move right)
+    let sums = if conv { convolution(step, args)? } else { matrix(step, args)? }
+    if !scaled { return cast_tensor(sums, .Int32)? }
+    check_scale(a[1])?
+    check_scale(a[4])?
+    check_scale(a[6])?
+    if a[1].len() != 1 || a[6].len() != 1 || a[7].len() != 1 || !(a[7].dtype is .Int8 | .UInt8) {
+        fail problem("expected scalar activation and output quantization parameters")
+    }
+    let filters = if conv { w.dims[0] } else if w.dims.len() >= 2 { w.dims[w.dims.len() - 1] } else { 1 }
+    if a[4].len() != 1 && a[4].len() != filters { fail problem("invalid weight scale shape") }
+    if present(n, 8) && (!(a[8].dtype is .Int32) || a[8].len() != filters) { fail problem("invalid quantized bias") }
+    let inner = if conv { product(sums.dims.view_of()[2..sums.dims.len()]) } else { 1 }
+    let y = zeros(a[7].dtype, sums.dims.clone())?
+    for j in 0..y.len() {
+        let filter = j / inner % filters
+        let bias = if present(n, 8) { a[8].i[filter].to_f64() } else { 0.0 }
+        // Match the CPU provider's binary32 rescaling before ties-to-even.
+        // Keeping an extra mantissa here changes some halfway results.
+        let multiplier = a[1].f[0].to_f32() * a[4].f[filter % a[4].len()].to_f32() / a[6].f[0].to_f32()
+        let scaled_sum = (sums.f[j] + bias).to_f32() * multiplier
+        y.i[j] = quantum(y.dtype, scaled_sum.to_f64(), a[7].i[0])?
+    }
+    y
+}

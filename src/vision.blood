@@ -1,0 +1,216 @@
+namespace onnxrt
+
+priv fn depth_space(n: Node, x: Tensor) -> Tensor fails { Error } {
+    let block = int_attr(n, "blocksize", 0)
+    if x.dims.len() != 4 || block < 1 || block > MAX_ELEMENTS.to_i64() {
+        fail problem("expected rank four and a positive blocksize")
+    }
+    let b = block.to_u64()
+    let down = n.op == "SpaceToDepth"
+    let crd = !down && text_attr(n, "mode", "DCR") == "CRD"
+    let shape = x.dims.clone()
+    if down {
+        if shape[2] % b != 0 || shape[3] % b != 0 || shape[1] > MAX_ELEMENTS / b / b {
+            fail problem("invalid SpaceToDepth blocksize")
+        }
+        shape[1] *= b * b
+        shape[2] /= b
+        shape[3] /= b
+    } else {
+        if shape[1] % (b * b) != 0 { fail problem("invalid DepthToSpace blocksize") }
+        shape[1] /= b * b
+        shape[2] *= b
+        shape[3] *= b
+    }
+    let y = zeros(x.dtype, shape.clone())?
+    let wide = if down { x.dims.clone() } else { shape }
+    let ch = wide[1]
+    let h = wide[2]
+    let w = wide[3]
+    for j in 0..x.len() {
+        let col = j % w
+        let row = j / w % h
+        let c = j / w / h % ch
+        let batch = j / w / h / ch
+        let within = row % b * b + col % b
+        let channel = if crd { c * b * b + within } else { within * ch + c }
+        let k = ((batch * ch * b * b + channel) * (h / b) + row / b) * (w / b) + col / b
+        if down { copy_at(mut y, k, x, j) } else { copy_at(mut y, j, x, k) }
+    }
+    y
+}
+
+priv fn affine_grid(n: Node, theta: Tensor, size: Tensor) -> Tensor fails { Error } {
+    require_float(theta)?
+    require_indices(size)?
+    let dims = dimensions(size.i)?
+    if dims.len() != 4 && dims.len() != 5 { fail problem("expected 2D or 3D grid") }
+    let rank = dims.len() - 2
+    let expected: Vec<u64> = [dims[0], rank, rank + 1]
+    if theta.dims != expected { fail problem("invalid affine transform shape") }
+    let corners = int_attr(n, "align_corners", 0) != 0
+    let spatial = dims.slice(2, dims.len())
+    let steps = strides(spatial)
+    let shape: Vec<u64> = [dims[0]]
+    for d in spatial { shape.push(d) }
+    shape.push(rank)
+    let y = zeros(theta.dtype, move shape)?
+    let width = product(spatial)
+    for j in 0..y.len() {
+        let base = (j / rank / width * rank + j % rank) * (rank + 1)
+        let sum = theta.f[base + rank]
+        for k in 0..rank {
+            let axis = rank - 1 - k
+            let d = spatial[axis]
+            let i = (j / rank / steps[axis] % d).to_f64()
+            let v = if d == 1 { 0.0 } else if corners { 2.0 * i / (d - 1).to_f64() - 1.0 }
+                else { (2.0 * i + 1.0) / d.to_f64() - 1.0 }
+            sum += v * theta.f[base + k]
+        }
+        y.f[j] = sum
+    }
+    y
+}
+
+priv fn grid_index(raw: i64, size: i64, mode: str, corners: bool) -> i64 fails { Error } {
+    if raw >= 0 && raw < size { return raw }
+    if mode == "zeros" { return -1 }
+    if mode == "border" { return if raw < 0 { 0 } else { size - 1 } }
+    if mode != "reflection" { fail problem("unsupported grid padding") }
+    if size == 1 { return 0 }
+    let length = if corners { size - 1 } else { size }
+    let v = raw.rem_floor(2 * length)
+    if v < size { v } else if corners { 2 * length - v } else { 2 * length - 1 - v }
+}
+
+priv fn grid_sample(n: Node, x: Tensor, grid: Tensor) -> Tensor fails { Error } {
+    require_float(x)?
+    require_float(grid)?
+    let r = x.dims.len()
+    if (r != 4 && r != 5) || grid.dims.len() != r || grid.dims[0] != x.dims[0] || grid.dims[r - 1] != r - 2 {
+        fail problem("invalid 2D or 3D grid shape")
+    }
+    let rank = r - 2
+    let corners = int_attr(n, "align_corners", 0) != 0
+    let mode = text_attr(n, "mode", "linear")
+    let pad_mode = text_attr(n, "padding_mode", "zeros")
+    let neighbors: u64 = match mode {
+        "nearest" => 1, "linear" | "bilinear" => 2, "cubic" | "bicubic" => 4,
+        _ => fail problem("invalid grid interpolation mode"),
+    }
+    let total = if rank == 2 { neighbors * neighbors } else { neighbors * neighbors * neighbors }
+    let shape: Vec<u64> = [x.dims[0], x.dims[1]]
+    for j in 1..r - 1 { shape.push(grid.dims[j]) }
+    let out_pixels = product(shape.view_of()[2..r])
+    let in_pixels = product(x.dims.view_of()[2..r])
+    if in_pixels == 0 { fail problem("empty grid source") }
+    let y = zeros(x.dtype, move shape)?
+    let steps = strides(x.dims)
+    let coords = Vec.filled<f64>(rank, 0.0)
+    for j in 0..y.len() {
+        let b = j / out_pixels / x.dims[1]
+        let site = (b * out_pixels + j % out_pixels) * rank
+        for k in 0..rank {
+            let d = x.dims[r - 1 - k].to_f64()
+            let v = grid.f[site + k]
+            if !v.is_finite() || v.abs() > 1000000000.0 { fail problem("invalid sampling grid coordinate") }
+            let p = if corners { (v + 1.0) * (d - 1.0) * 0.5 } else { ((v + 1.0) * d - 1.0) * 0.5 }
+            coords[k] = narrow_float(grid.dtype, p)
+        }
+        let sum: f64 = 0.0
+        for tap in 0..total {
+            let pos = j / out_pixels * in_pixels
+            let code = tap
+            let weight: f64 = 1.0
+            for k in 0..rank {
+                let v = coords[k]
+                let index = if neighbors == 1 { v.round_ties_even().to_i64() }
+                    else { v.floor().to_i64() + (code % neighbors).to_i64() - (if neighbors == 4 { 1 } else { 0 }) }
+                code /= neighbors
+                let axis = r - 1 - k
+                let mapped = grid_index(index, x.dims[axis].to_i64(), pad_mode, corners)?
+                if mapped < 0 { weight = 0.0; break }
+                pos += mapped.to_u64() * steps[axis]
+                let distance = v - index.to_f64()
+                if neighbors == 2 { weight *= 1.0 - distance.abs() }
+                if neighbors == 4 { weight *= cubic_weight(distance, -0.75) }
+            }
+            if weight != 0.0 { sum += weight * x.f[pos] }
+        }
+        y.f[j] = sum
+    }
+    y
+}
+
+@derive(Copy)
+priv struct Rect {
+    x0: f64
+    x1: f64
+    y0: f64
+    y1: f64
+}
+
+priv fn rect_at(x: Tensor, pos: u64, center: bool) -> Rect {
+    let a = x.f[pos]
+    let b = x.f[pos + 1]
+    let c = x.f[pos + 2]
+    let d = x.f[pos + 3]
+    if center { return Rect { x0: a - c / 2.0, x1: a + c / 2.0, y0: b - d / 2.0, y1: b + d / 2.0 } }
+    Rect { x0: b.min(d), x1: b.max(d), y0: a.min(c), y1: a.max(c) }
+}
+
+priv fn overlaps(x: Rect, y: Rect, threshold: f64) -> bool {
+    let width = x.x1.min(y.x1) - x.x0.max(y.x0)
+    let height = x.y1.min(y.y1) - x.y0.max(y.y0)
+    if width <= 0.0 || height <= 0.0 { return false }
+    let area = width * height
+    let union = (x.x1 - x.x0) * (x.y1 - x.y0) + (y.x1 - y.x0) * (y.y1 - y.y0) - area
+    area > threshold * union
+}
+
+priv fn nms(n: Node, a: Vec<view Tensor>) -> Tensor fails { Error } {
+    let boxes = a[0]
+    let scores = a[1]
+    require_float(boxes)?
+    require_float(scores)?
+    if boxes.dims.len() != 3 || scores.dims.len() != 3 || boxes.dims[0] != scores.dims[0] ||
+        boxes.dims[1] != scores.dims[2] || boxes.dims[2] != 4 { fail problem("invalid boxes or scores") }
+    let limit = if present(n, 2) { scalar_int(a[2])? } else { 0 }
+    for j in 3..5 {
+        if present(n, j) && a[j].f.len() != 1 { fail problem("expected scalar threshold") }
+    }
+    let iou = if present(n, 3) { a[3].f[0] } else { 0.0 }
+    let threshold = if present(n, 4) { a[4].f[0] } else { std.f64.NEG_INFINITY }
+    if limit < 0 || iou < 0.0 || iou > 1.0 { fail problem("invalid NMS parameters") }
+    let center = int_attr(n, "center_point_box", 0) != 0
+    let num = boxes.dims[1]
+    let data: Vec<i64> = []
+    for b in 0..boxes.dims[0] {
+        for c in 0..scores.dims[1] {
+            let base = (b * scores.dims[1] + c) * num
+            let order: Vec<u64> = []
+            for j in 0..num { if scores.f[base + j] > threshold { order.push(j) } }
+            order.sort_by { i, j =>
+                if scores.f[base + i] > scores.f[base + j] { .Less }
+                else if scores.f[base + i] < scores.f[base + j] { .Greater }
+                else { i.cmp(j) }
+            }
+            let selected: Vec<Rect> = []
+            for j in order {
+                if selected.len() >= limit.to_u64() { break }
+                let rect = rect_at(boxes, (b * num + j) * 4, center)
+                let keep = for other in selected {
+                    if overlaps(rect, other, iou) { break false }
+                } else { true }
+                if keep {
+                    if data.len() + 3 > MAX_ELEMENTS { fail problem("too many selected boxes") }
+                    selected.push(rect)
+                    data.push(b.to_i64())
+                    data.push(c.to_i64())
+                    data.push(j.to_i64())
+                }
+            }
+        }
+    }
+    Tensor.from_ints(.Int64, [data.len() / 3, 3], move data)?
+}

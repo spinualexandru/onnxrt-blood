@@ -1,0 +1,216 @@
+namespace onnxrt
+
+priv fn reader(data: [u8]) -> proto.Reader fails { proto.Error } {
+    proto.Reader.new(data, proto.Options { max_message_bytes: 2_147_483_647 })?
+}
+
+priv fn packing(t: DType) -> u64 {
+    match t {
+        .UInt4 | .Int4 | .Float4E2M1 => 2,
+        .UInt2 | .Int2 => 4,
+        _ => 1,
+    }
+}
+
+priv fn from_raw(dtype: DType, move shape: Vec<u64>, raw: [u8]) -> Tensor fails { Error } {
+    let n = count(shape)?
+    let pack = packing(dtype)
+    if pack != 1 {
+        if raw.len() != (n + pack - 1) / pack { fail problem("wrong packed tensor byte length") }
+        let y = zeros(dtype, move shape)?
+        for j in 0..n {
+            let shift = j % pack * (8 / pack)
+            let bits = raw[j / pack].to_u64() >> shift
+            if compact(dtype) { y.f[j] = float_value(dtype, bits & 15) }
+            else { y.i[j] = narrow_int(dtype, bits.to_i64()) }
+        }
+        return y
+    }
+    let width = byte_width(dtype)
+    if raw.len() != n * width {
+        fail problem("expected ${n * width} bytes for $dtype $shape, found ${raw.len()}")
+    }
+    let y = zeros(dtype, move shape)?
+    for j in 0..n {
+        let p = j * width
+        if compact(dtype) { y.f[j] = float_value(dtype, raw[p].to_u64()); continue }
+        match dtype {
+            .Float => y.f[j] = std.f32.from_bits(std.bytes.load_u32_le(raw, p)).to_f64(),
+            .Double => y.f[j] = std.f64.from_bits(std.bytes.load_u64_le(raw, p)),
+            .Float16 => y.f[j] = std.f16.from_bits(std.bytes.load_u16_le(raw, p)).to_f64(),
+            .BFloat16 => y.f[j] = std.f32.from_bits(std.bytes.load_u16_le(raw, p).to_u32() << 16).to_f64(),
+            .UInt64 | .Int64 => y.i[j] = std.bytes.load_i64_le(raw, p),
+            .UInt32 => y.i[j] = std.bytes.load_u32_le(raw, p).to_i64(),
+            .Int32 => y.i[j] = std.bytes.load_i32_le(raw, p).to_i64(),
+            .UInt16 => y.i[j] = std.bytes.load_u16_le(raw, p).to_i64(),
+            .Int16 => y.i[j] = std.bytes.load_i16_le(raw, p).to_i64(),
+            _ => y.i[j] = narrow_int(dtype, raw[p].to_i64()),
+        }
+    }
+    y
+}
+
+/// Read TensorProto, including repeated scalar fields in both packed and
+/// unpacked form. Keep raw_data as a slice into the file until shape is known.
+priv fn parse_tensor(data: [u8], blobs: Map<str, Vec<u8>>) -> (str, Tensor) fails { Error, proto.Error } {
+    let r = reader(data)?
+    let name = ""
+    let dims: Vec<i64> = []
+    let dtype: DType = .Undefined
+    let floats: Vec<f32> = []
+    let doubles: Vec<f64> = []
+    let ints: Vec<i64> = []
+    let small: Vec<i32> = []
+    let unsigned: Vec<u64> = []
+    let meta: Map<str, str> = Map.new()
+    let external = false
+    let raw: Option<proto.Field> = .None
+    while r.next(data)? is .Some(field) {
+        match field.number() {
+            1 => r.read_repeated_int64(data, field, mut dims)?,
+            2 => dtype = DType.from_code(r.int32(data, field)?.to_i64())?,
+            3 => fail problem("segmented tensors are unsupported"),
+            4 => r.read_repeated_float(data, field, mut floats)?,
+            5 => r.read_repeated_int32(data, field, mut small)?,
+            7 => r.read_repeated_int64(data, field, mut ints)?,
+            8 => name = r.string(data, field)?,
+            9 => {
+                if raw.is_some() { fail problem("duplicate tensor raw_data") }
+                raw = .Some(field)
+            },
+            10 => r.read_repeated_double(data, field, mut doubles)?,
+            11 => r.read_repeated_uint64(data, field, mut unsigned)?,
+            13 => {
+                let (key, value) = external_field(r.bytes_view(data, field)?)?
+                if meta.contains(key) { fail problem("duplicate external tensor key '$key'") }
+                meta.insert(move key, move value)
+            },
+            14 => {
+                let location = r.int32(data, field)?
+                if location != 0 && location != 1 { fail problem("invalid tensor data_location") }
+                external = location == 1
+            },
+            _ => (),
+        }
+    }
+    let shape = dimensions(dims)?
+    if dtype is .Undefined { fail problem("tensor '$name' has no element type") }
+    let typed = floats.len() + doubles.len() + ints.len() + unsigned.len() + small.len()
+    if (raw.is_some() || external) && typed > 0 { fail problem("mixed typed and raw tensor data") }
+    if (!floats.is_empty() && !(dtype is .Float)) || (!doubles.is_empty() && !(dtype is .Double)) ||
+        (!ints.is_empty() && !(dtype is .Int64)) || (!unsigned.is_empty() && !(dtype is .UInt32 | .UInt64)) ||
+        (!small.is_empty() && dtype is .Float | .Double | .Int64 | .UInt32 | .UInt64) {
+        fail problem("tensor data does not match $dtype")
+    }
+    if external {
+        if raw.is_some() { fail problem("both external and embedded tensor data") }
+        return (name, external_tensor(blobs, meta, dtype, move shape)?)
+    }
+    if raw is .Some(field) {
+        return (name, from_raw(dtype, move shape, r.bytes_view(data, field)?)?)
+    }
+    if dtype is .Float { return (name, Tensor.from_f32(move shape, floats)?) }
+    if dtype is .Double { return (name, Tensor.from_floats(dtype, move shape, move doubles)?) }
+    if packing(dtype) > 1 || compact(dtype) {
+        let bytes: Vec<u8> = [(v & 255).to_u8() for v in small]
+        return (name, from_raw(dtype, move shape, bytes)?)
+    }
+    if dtype is .Float16 | .BFloat16 {
+        let values: Vec<f64> = []
+        for v in small {
+            let bits = (v & 65535).to_u16()
+            if dtype is .Float16 {
+                values.push(std.f16.from_bits(bits).to_f64())
+            } else {
+                values.push(std.f32.from_bits(bits.to_u32() << 16).to_f64())
+            }
+        }
+        return (name, Tensor.from_floats(dtype, move shape, move values)?)
+    }
+    if dtype is .UInt32 | .UInt64 {
+        for v in unsigned { ints.push(v.cast_signed()) }
+    } else if !(dtype is .Int64) {
+        for v in small { ints.push(v.to_i64()) }
+    }
+    (name, Tensor.from_ints(dtype, move shape, move ints)?)
+}
+
+/// Decode an ONNX TensorProto file (such as an ONNX backend test input).
+pub fn Tensor.decode(data: [u8]) -> Tensor fails { Error } {
+    let (_, x) = parse_tensor(data, Map.new()) catch {
+        proto.Error { at, fault } => fail problem("invalid TensorProto at byte $at ($fault)"),
+        _ => ?,
+    }
+    x
+}
+
+/// Serialize a standalone TensorProto using little-endian raw_data.
+pub fn Tensor.encode(x: Tensor, name: str) -> Vec<u8> {
+    let w = proto.Writer.new()
+    for d in x.dims { w.present_int64(1, d.to_i64()) }
+    w.int64(2, x.dtype.code())
+    w.string(8, name)
+    let pack = packing(x.dtype)
+    if pack > 1 {
+        let bytes = Vec.filled<u8>((x.len() + pack - 1) / pack, 0)
+        let bits = 8 / pack
+        let mask: u64 = (1 << bits) - 1
+        for j in 0..x.len() {
+            let code = if compact(x.dtype) { float_code(x.dtype, x.f[j], false, "up") } else { x.i[j].cast_unsigned() }
+            bytes[j / pack] |= ((code & mask) << (j % pack * bits)).to_u8()
+        }
+        w.present_bytes(9, bytes)
+        return proto.Writer.finish(move w)
+    }
+    let raw = Vec.with_capacity<u8>(x.len() * byte_width(x.dtype))
+    for value in x.f {
+        if compact(x.dtype) { raw.push(float_code(x.dtype, value, false, "up").to_u8()); continue }
+        match x.dtype {
+            .Double => raw.push_u64_le(value.to_bits()),
+            .Float16 => raw.push_u16_le(value.to_f16().to_bits()),
+            .BFloat16 => raw.push_u16_le((value.to_f32().to_bits() >> 16).to_u16()),
+            _ => raw.push_u32_le(value.to_f32().to_bits()),
+        }
+    }
+    let width = byte_width(x.dtype)
+    for value in x.i {
+        let bits = value.cast_unsigned()
+        match width {
+            1 => raw.push((bits & 255).to_u8()),
+            2 => raw.push_u16_le((bits & 65535).to_u16()),
+            4 => raw.push_u32_le((bits & 0xffffffff).to_u32()),
+            _ => raw.push_u64_le(bits),
+        }
+    }
+    w.present_bytes(9, raw)
+    proto.Writer.finish(move w)
+}
+
+// External file names are opaque keys, never paths opened by the decoder.
+priv fn external_field(data: [u8]) -> (str, str) fails { proto.Error } {
+    let r = reader(data)?
+    let key = ""
+    let value = ""
+    while r.next(data)? is .Some(f) {
+        if f.number() == 1 { key = r.string(data, f)? }
+        if f.number() == 2 { value = r.string(data, f)? }
+    }
+    (key, value)
+}
+
+priv fn external_offset(text: str) -> u64 fails { Error } {
+    std.num.parse_u64(text) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail problem("invalid external tensor byte range"),
+    }
+}
+
+priv fn external_tensor(blobs: Map<str, Vec<u8>>, meta: Map<str, str>, dtype: DType, move shape: Vec<u64>) -> Tensor fails { Error } {
+    let path = meta.get("location") ?? ""
+    if path.is_empty() { fail problem("missing external tensor location") }
+    let .Some(data) = blobs.get_view(path) else { fail problem("missing external data '$path'") }
+    let start = external_offset(meta.get("offset") ?? "0")?
+    if start > data.len() { fail problem("invalid offset in '$path'") }
+    let length = if meta.get_view("length") is .Some(v) { external_offset(v)? } else { data.len() - start }
+    if length > data.len() - start { fail problem("truncated external data '$path'") }
+    from_raw(dtype, move shape, data.view_of()[start..start + length])?
+}

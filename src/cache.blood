@@ -1,0 +1,43 @@
+namespace onnxrt
+
+// A batch can have different write positions even when its heads are packed
+// together. Only the sequence dimension wraps in circular mode.
+priv fn tensor_scatter(n: Node, a: Vec<view Tensor>) -> Tensor fails { Error } {
+    let x = a[0]
+    let update = a[1]
+    same_type(x, update)?
+    let rank = x.dims.len()
+    let axis = axis_index(int_attr(n, "axis", -2), rank)?
+    if axis == 0 || rank != update.dims.len() { fail problem("invalid cache rank or axis") }
+    for j in 0..rank {
+        if j != axis && x.dims[j] != update.dims[j] { fail problem("cache dimension $j differs") }
+    }
+    let capacity = x.dims[axis]
+    let len = update.dims[axis]
+    if len > capacity { fail problem("update is longer than cache") }
+    let circular = match text_attr(n, "mode", "linear") {
+        "linear" => false, "circular" => true,
+        _ => fail problem("invalid cache write mode"),
+    }
+    if present(n, 2) {
+        require_indices(a[2])?
+        if a[2].dims.len() != 1 || a[2].len() != x.dims[0] { fail problem("expected a write index per batch") }
+    }
+    let y = x.to_owned()
+    if len == 0 { return y }
+    let rows = product(x.dims.view_of()[1..axis])
+    let stride = product(x.dims.view_of()[axis + 1..rank])
+    for b in 0..x.dims[0] {
+        let start = if present(n, 2) { a[2].i[b] } else { 0 }
+        if circular { start = start.rem_floor(capacity.to_i64()) }
+        if start < 0 || (!circular && start.to_u64() > capacity - len) { fail problem("cache write outside sequence axis") }
+        for r in b * rows..(b + 1) * rows {
+            for j in 0..len {
+                let dst = (r * capacity + (start.to_u64() + j) % capacity) * stride
+                let src = (r * len + j) * stride
+                for k in 0..stride { copy_at(mut y, dst + k, update, src + k) }
+            }
+        }
+    }
+    y
+}

@@ -1,0 +1,213 @@
+namespace onnxrt
+
+priv fn dropout(n: Node, a: Vec<view Tensor>) -> Vec<Tensor> fails { Error } {
+    if present(n, 2) {
+        if a[2].len() != 1 || !(a[2].dtype is .Bool) { fail problem("invalid training_mode") }
+        if truth(a[2], 0) { fail problem("training-mode Dropout is unsupported") }
+    }
+    let out: Vec<Tensor> = [a[0].to_owned()]
+    if n.outputs.len() > 1 {
+        out.push(Tensor.from_ints(.Bool, a[0].dims.clone(), Vec.filled(a[0].len(), 1))?)
+    }
+    out
+}
+
+priv fn layer_norm(n: Node, a: Vec<view Tensor>) -> Vec<Tensor> fails { Error } {
+    let x = a[0]
+    require_float(x)?
+    require_float(a[1])?
+    let axis = axis_index(int_attr(n, "axis", -1), x.dims.len())?
+    let width = product(x.dims.view_of()[axis..x.dims.len()])
+    if width == 0 { fail problem("empty normalized axes") }
+    let rms = n.op == "RMSNormalization"
+    let eps = float_attr(n, "epsilon", 0.00001)
+    let stash = DType.from_code(int_attr(n, "stash_type", 1))?
+    if !stash.is_float() { fail problem("normalization stash type must be floating point") }
+    let scale = aligned(a[1].dims, x.dims)?
+    let bias: Vec<u64> = []
+    if present(n, 2) {
+        require_float(a[2])?
+        bias = aligned(a[2].dims, x.dims)?
+    }
+    let shape = x.dims.clone()
+    for j in axis..shape.len() { shape[j] = 1 }
+    let mean = zeros(stash, shape.clone())?
+    let inv = zeros(stash, move shape)?
+    let y = zeros(x.dtype, x.dims.clone())?
+    for row in 0..mean.len() {
+        let start = row * width
+        let avg: f64 = 0.0
+        if !rms {
+            for j in 0..width { avg += x.f[start + j] }
+            avg /= width.to_f64()
+        }
+        let variance: f64 = 0.0
+        for j in 0..width {
+            let d = x.f[start + j] - avg
+            variance += d * d
+        }
+        mean.f[row] = avg
+        inv.f[row] = 1.0 / (variance / width.to_f64() + eps).sqrt()
+        for j in start..start + width {
+            let b = if bias.is_empty() { 0.0 } else { a[2].f[offset(j, x.dims, bias)] }
+            y.f[j] = (x.f[j] - avg) * inv.f[row] * a[1].f[offset(j, x.dims, scale)] + b
+        }
+    }
+    [move y, move mean, move inv]
+}
+
+priv fn channel_norm(n: Node, a: Vec<view Tensor>) -> Tensor fails { Error } {
+    let x = a[0]
+    require_float(x)?
+    if x.dims.len() < 2 || x.dims[1] == 0 { fail problem("missing channel dimension") }
+    let batch_norm = n.op == "BatchNormalization"
+    let group_norm = n.op == "GroupNormalization"
+    if int_attr(n, "training_mode", 0) != 0 { fail problem("training-mode normalization is unsupported") }
+    let channels = x.dims[1]
+    let groups = if group_norm { int_attr(n, "num_groups", 0) } else { channels.to_i64() }
+    if groups <= 0 || channels % groups.to_u64() != 0 { fail problem("invalid group count") }
+    let per_group = channels / groups.to_u64()
+    let per_channel = product(x.dims.view_of()[2..x.dims.len()])
+    let width = per_channel * per_group
+    let per_scale = if group_norm && n.version < 21 { per_group } else { 1 }
+    for j in 1..n.sources.len() {
+        require_float(a[j])?
+        if a[j].len() != channels / per_scale { fail problem("invalid normalization parameter shape") }
+    }
+    let eps = float_attr(n, "epsilon", 0.00001)
+    let y = zeros(x.dtype, x.dims.clone())?
+    if y.len() == 0 { return y }
+    for row in 0..x.len() / width {
+        let c = row % groups.to_u64()
+        let start = row * width
+        let mean: f64 = 0.0
+        let variance: f64 = 0.0
+        if batch_norm {
+            mean = a[3].f[c]
+            variance = a[4].f[c]
+        } else {
+            for j in start..start + width { mean += x.f[j] }
+            mean /= width.to_f64()
+            for j in start..start + width {
+                let d = x.f[j] - mean
+                variance += d * d
+            }
+            variance /= width.to_f64()
+        }
+        let inv = 1.0 / (variance + eps).sqrt()
+        for j in start..start + width {
+            let k = j / per_channel % channels / per_scale
+            y.f[j] = (x.f[j] - mean) * inv * a[1].f[k] + a[2].f[k]
+        }
+    }
+    y
+}
+
+priv fn lp_norm(n: Node, x: Tensor) -> Tensor fails { Error } {
+    require_float(x)?
+    let axis = axis_index(int_attr(n, "axis", -1), x.dims.len())?
+    let width = x.dims[axis]
+    let p = int_attr(n, "p", 2)
+    if p != 1 && p != 2 { fail problem("LpNormalization supports p=1 or 2") }
+    let inner = product(x.dims.view_of()[axis + 1..x.dims.len()])
+    let y = zeros(x.dtype, x.dims.clone())?
+    if width == 0 { return y }
+    for j in 0..x.len() / width {
+        let start = (j / inner) * inner * width + j % inner
+        let norm: f64 = 0.0
+        for k in 0..width {
+            let v = x.f[start + k * inner]
+            norm += if p == 1 { v.abs() } else { v * v }
+        }
+        if p == 2 { norm = norm.sqrt() }
+        for k in 0..width { y.f[start + k * inner] = x.f[start + k * inner] / norm }
+    }
+    y
+}
+
+priv fn lrn(n: Node, x: Tensor) -> Tensor fails { Error } {
+    require_float(x)?
+    let size = int_attr(n, "size", 0)
+    if size < 1 || size > MAX_ELEMENTS.to_i64() || x.dims.len() < 3 { fail problem("invalid LRN window") }
+    let alpha = float_attr(n, "alpha", 0.0001) / size.to_f64()
+    let beta = float_attr(n, "beta", 0.75)
+    let bias = float_attr(n, "bias", 1.0)
+    let inner = product(x.dims.view_of()[2..x.dims.len()])
+    let channels = x.dims[1]
+    let y = zeros(x.dtype, x.dims.clone())?
+    for j in 0..x.len() {
+        let c = j / inner % channels
+        let base = j - c * inner
+        let first = std.num.max(0, c.to_i64() - (size - 1) / 2).to_u64()
+        let end = std.num.min(channels, c + size.to_u64() / 2 + 1)
+        let sum: f64 = 0.0
+        for k in first..end {
+            let v = x.f[base + k * inner]
+            sum += v * v
+        }
+        y.f[j] = x.f[j] / (bias + alpha * sum).pow(beta)
+    }
+    y
+}
+
+priv fn loss(n: Node, a: Vec<view Tensor>) -> Vec<Tensor> fails { Error } {
+    let x = a[0]
+    let labels = a[1]
+    require_float(x)?
+    require_indices(labels)?
+    if x.dims.len() < 2 || labels.dims.len() + 1 != x.dims.len() { fail problem("invalid label rank") }
+    let classes = x.dims[1]
+    for j in 0..labels.dims.len() {
+        if labels.dims[j] != x.dims[if j == 0 { j } else { j + 1 }] { fail problem("invalid label shape") }
+    }
+    let inner = product(x.dims.view_of()[2..x.dims.len()])
+    if present(n, 2) {
+        same_type(x, a[2])?
+        if a[2].len() != classes { fail problem("expected one weight per class") }
+    }
+    let log_scores = if n.op == "SoftmaxCrossEntropyLoss" {
+        softmax(Node { op: "LogSoftmax", version: 13, attrs: [Attribute { name: "axis", int_value: 1 }] }, x)?
+    } else { x.to_owned() }
+    let reduction = text_attr(n, "reduction", "mean")
+    let individual = reduction == "none"
+    let y = zeros(x.dtype, if individual { labels.dims.clone() } else { [] })?
+    let total: f64 = 0.0
+    for j in 0..labels.len() {
+        let label = labels.i[j]
+        if attr(n, "ignore_index") is .Some(ignore) && label == ignore.int_value { continue }
+        if label < 0 || label.to_u64() >= classes { fail problem("class index out of range") }
+        let c = label.to_u64()
+        let weight = if present(n, 2) { a[2].f[c] } else { 1.0 }
+        let index = (j / inner * classes + c) * inner + j % inner
+        y.f[if individual { j } else { 0 }] -= weight * log_scores.f[index]
+        total += weight
+    }
+    if reduction == "mean" { y.f[0] /= total }
+    [move y, move log_scores]
+}
+
+priv fn mean_variance(n: Node, x: Tensor) -> Tensor fails { Error } {
+    require_float(x)?
+    let axes: Vec<i64> = if attr(n, "axes").is_some() { ints_attr(n, "axes") } else { [0, 2, 3] }
+    let reduce_axis = axes_mask(axes, x.dims.len())?
+    let shape = x.dims.clone()
+    let width: u64 = 1
+    for j in 0..shape.len() {
+        if reduce_axis[j] { width *= shape[j]; shape[j] = 1 }
+    }
+    let y = zeros(x.dtype, x.dims.clone())?
+    if y.len() == 0 { return y }
+    let steps = aligned(shape, x.dims)?
+    let means = Vec.filled<f64>(product(shape), 0.0)
+    let variance = Vec.filled<f64>(product(shape), 0.0)
+    for j in 0..x.len() { means[offset(j, x.dims, steps)] += x.f[j] }
+    for v in mut means { v /= width.to_f64() }
+    for j in 0..x.len() {
+        let k = offset(j, x.dims, steps)
+        y.f[j] = x.f[j] - means[k]
+        variance[k] += y.f[j] * y.f[j]
+    }
+    for v in mut variance { v = (v / width.to_f64()).sqrt() + 1e-9 }
+    for j in 0..x.len() { y.f[j] /= variance[offset(j, x.dims, steps)] }
+    y
+}

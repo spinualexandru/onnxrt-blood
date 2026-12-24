@@ -1,0 +1,88 @@
+/// Numeric conversions for ONNX float8 and packed float4 tensors. Positive
+/// finite codes are monotonically increasing, including subnormal values.
+namespace onnxrt
+
+priv fn compact(t: DType) -> bool {
+    t is .Float8E4M3FN | .Float8E4M3FNUZ | .Float8E5M2 | .Float8E5M2FNUZ | .Float4E2M1 | .Float8E8M0
+}
+
+priv fn power_of_two(e: i64) -> f64 {
+    std.f64.from_bits((e + 1023).to_u64() << 52)
+}
+
+priv fn float_value(t: DType, code: u64) -> f64 {
+    if t is .Float8E8M0 {
+        if code == 255 { return std.f64.NAN }
+        return power_of_two(code.to_i64() - 127)
+    }
+    let sign: u64 = if t is .Float4E2M1 { 8 } else { 128 }
+    let mag = code & (sign - 1)
+    let negative = code & sign != 0
+    let uz = t is .Float8E4M3FNUZ | .Float8E5M2FNUZ
+    if (uz && mag == 0 && negative) || (t is .Float8E4M3FN && mag == 127) { return std.f64.NAN }
+    if t is .Float8E5M2 && mag >= 124 {
+        if mag > 124 { return std.f64.NAN }
+        return if negative { std.f64.NEG_INFINITY } else { std.f64.INFINITY }
+    }
+    let unit: u64 = match t {
+        .Float8E4M3FN | .Float8E4M3FNUZ => 8, .Float4E2M1 => 2, _ => 4,
+    }
+    let bias: i64 = match t {
+        .Float8E4M3FN => 7, .Float8E4M3FNUZ => 8, .Float8E5M2 => 15,
+        .Float8E5M2FNUZ => 16, _ => 1,
+    }
+    let exponent = (mag / unit).to_i64()
+    let frac = (mag % unit).to_f64() / unit.to_f64()
+    let v = if exponent == 0 { power_of_two(1 - bias) * frac }
+        else { power_of_two(exponent - bias) * (1.0 + frac) }
+    if negative { -v } else { v }
+}
+
+priv fn float_code(t: DType, value: f64, saturate: bool, mode: str) -> u64 {
+    let uz = t is .Float8E4M3FNUZ | .Float8E5M2FNUZ
+    let sign: u64 = if value.to_bits() >> 63 == 0 || t is .Float8E8M0 { 0 }
+        else if t is .Float4E2M1 { 8 } else { 128 }
+    if value.is_nan() {
+        if t is .Float4E2M1 { return sign }
+        return if uz { 128 } else { 255 }
+    }
+    let x = value.abs()
+    let last: u64 = match t {
+        .Float4E2M1 => 7, .Float8E4M3FN => 126, .Float8E5M2 => 123, .Float8E8M0 => 254, _ => 127,
+    }
+    let high = float_value(t, last)
+    if x >= high {
+        let half_step = (high - float_value(t, last - 1)) * 0.5
+        let overflow = x > high + half_step || (x == high + half_step && last % 2 == 1)
+        if overflow && !saturate && !(t is .Float4E2M1) {
+            if t is .Float8E5M2 { return sign | 124 }
+            return if uz { 128 } else { 255 }
+        }
+        return sign | last
+    }
+    let lo: u64 = 0
+    let hi = last
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if float_value(t, mid) <= x { lo = mid } else { hi = mid }
+    }
+    let lower = float_value(t, lo)
+    let upper = float_value(t, hi)
+    let up = if t is .Float8E8M0 && mode == "up" { x > lower }
+        else if t is .Float8E8M0 && mode == "down" { false }
+        else { x - lower > upper - x || (x - lower == upper - x && lo % 2 == 1) }
+    let code = if up { hi } else { lo }
+    if uz && code == 0 { 0 } else { sign | code }
+}
+
+priv fn cast_op(n: Node, a: Vec<view Tensor>) -> Tensor fails { Error } {
+    let dtype = if n.op == "Cast" { DType.from_code(int_attr(n, "to", 0))? } else { a[1].dtype }
+    if !compact(dtype) { return cast_tensor(a[0], dtype)? }
+    let saturate = int_attr(n, "saturate", 1) != 0
+    let mode = text_attr(n, "round_mode", "up")
+    let y = zeros(dtype, a[0].dims.clone())?
+    for j in 0..y.len() {
+        y.f[j] = float_value(dtype, float_code(dtype, as_float(a[0], j), saturate, mode))
+    }
+    y
+}

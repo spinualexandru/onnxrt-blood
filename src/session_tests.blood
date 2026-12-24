@@ -1,0 +1,126 @@
+namespace onnxrt
+
+test "session reuses its plan and validates feeds" {
+    let g = Graph {
+        inputs: [ValueInfo { name: "x", dtype: .Float }],
+        outputs: [ValueInfo { name: "y", dtype: .Float }],
+        nodes: [Node { op: "Identity", inputs: ["x"], outputs: ["y"] }],
+    }
+    let s = compile_scope(move g, 18, 9, Map.new(), 0)?
+    assert (try s.run(Map.new())).is_err()
+    for i in 0..3 {
+        let feeds: Map<str, Tensor> = Map.new()
+        feeds.insert("x", Tensor.from_floats(.Float, [], [i.to_f64()])?)
+        let out = s.run(move feeds)?
+        assert out.get("y")?.f[0] == i.to_f64()
+    }
+}
+
+test "load ONNX and classify a dynamic batch" {
+    provide { std.sys.Host } {
+        let session = InferenceSession.open("examples/classifier.onnx")?
+        let input = Tensor.decode(std.sys.Fs.read("examples/features.pb")?)?
+        let feeds: Map<str, Tensor> = Map.new()
+        feeds.insert("features", move input)
+        let out = session.run(move feeds)?
+        let p = out.get("probabilities")?
+        assert p.dims == [2, 2]
+        assert (p.f[0] - 0.97068777).abs() < 0.000001
+        assert out.get("classes")?.i == [0, 1]
+    }
+}
+
+priv fn test_input(move name: str, move value: Tensor) -> Map<str, Tensor> {
+    let inputs: Map<str, Tensor> = Map.new()
+    inputs.insert(move name, move value)
+    inputs
+}
+
+test "overridable initializers never leak between runs" {
+    let weight = Tensor.from_ints(.Int64, [], [7])?
+    let g = Graph {
+        inputs: [ValueInfo { name: "weight", dtype: .Int64 }],
+        outputs: [ValueInfo { name: "weight", dtype: .Int64 }],
+        weights: [("weight", move weight)],
+    }
+    let s = compile_scope(move g, 18, 9, Map.new(), 0)?
+    assert s.inputs()[0].has_default
+    let override = test_input("weight", Tensor.from_ints(.Int64, [], [15])?)
+    assert s.run(move override)?.get("weight")?.i[0] == 15
+    assert s.run(Map.new())?.get("weight")?.i[0] == 7
+    assert (try s.run(test_input("bogus", zeros(.Int64, [])?))).is_err()
+    assert (try s.run(test_input("weight", zeros(.Float, [])?))).is_err()
+}
+
+test "selected outputs prune unrelated failure paths" {
+    let g = Graph {
+        inputs: [ValueInfo { name: "x", dtype: .Int64 }],
+        nodes: [
+            Node { op: "Identity", inputs: ["x"], outputs: ["v"] },
+            Node { op: "Add", inputs: ["v", "v"], outputs: ["ok"] },
+            Node { op: "Div", inputs: ["v", "v"], outputs: ["bad"] },
+        ],
+        outputs: [ValueInfo { name: "ok", dtype: .Int64 }, ValueInfo { name: "bad", dtype: .Int64 }],
+    }
+    let s = compile_scope(move g, 18, 9, Map.new(), 0)?
+    let feeds = test_input("x", zeros(.Int64, [])?)
+    assert (try s.run(feeds.clone())).is_err()
+    assert (try s.run_selected(feeds.clone(), ["unknown"])).is_err()
+    let selected = s.run_selected(move feeds, ["ok"])?
+    assert selected.len() == 1
+    assert selected.get("ok")?.i[0] == 0
+}
+
+test "symbol bindings are local to a run and shape errors are recoverable" {
+    provide { std.sys.Host } {
+        let s = InferenceSession.open("examples/classifier.onnx")?
+        assert s.inputs()[0].symbols[0] == "batch"
+        assert s.inputs()[0].dims == [-1, 3]
+        assert s.outputs().len() == 2
+        assert s.name() == "classifier"
+        assert s.ir_version() == 9
+        assert s.opset() == 18
+        assert (try s.run(test_input("features", zeros(.Float, [1, 2])?))).is_err()
+        assert (try s.run(test_input("features", zeros(.Double, [1, 3])?))).is_err()
+        let first = s.run(test_input("features", zeros(.Float, [4, 3])?))?
+        assert first.get("classes")?.dims == [4]
+        let second = s.run(test_input("features", zeros(.Float, [0, 3])?))?
+        assert second.get("probabilities")?.dims == [0, 2]
+    }
+}
+
+test "graph plan rejects missing producers, cycles and duplicate writes" {
+    let g = Graph {
+        inputs: [ValueInfo { name: "x", dtype: .Float }],
+        nodes: [Node { op: "Identity", inputs: ["y"], outputs: ["y"] }],
+        outputs: [ValueInfo { name: "y", dtype: .Float }],
+    }
+    assert (try compile_scope(g.clone(), 18, 9, Map.new(), 0)).is_err()
+    g.nodes[0].inputs[0] = "x"
+    g.nodes[0].outputs[0] = "x"
+    assert (try compile_scope(g.clone(), 18, 9, Map.new(), 0)).is_err()
+    g.nodes[0].outputs[0] = "y"
+    g.nodes[0].op = "Unknown"
+    assert (try compile_scope(move g, 18, 9, Map.new(), 0)).is_err()
+}
+
+test "external data requires an explicit mapping and valid byte range" {
+    let meta: Map<str, str> = Map.new()
+    meta.insert("location", "model.data")
+    meta.insert("offset", "1")
+    meta.insert("length", "4")
+    let blobs: Map<str, Vec<u8>> = Map.new()
+    assert (try external_tensor(blobs, meta, .Float, [1])).is_err()
+    blobs.insert("model.data", [0, 0, 0, 128, 63, 0])
+    assert external_tensor(blobs, meta, .Float, [1])?.f[0] == 1.0
+    meta.insert("offset", "3")
+    assert (try external_tensor(blobs, meta, .Float, [1])).is_err()
+}
+
+test "truncated protobufs and unknown element codes produce errors" {
+    let broken: Vec<Vec<u8>> = [[], [0], [8, 255], [58, 255, 255, 127], [16, 99], [8, 1, 16, 1, 74, 1, 5]]
+    for bytes in broken {
+        assert (try InferenceSession.from_bytes(bytes)).is_err()
+        assert (try Tensor.decode(bytes)).is_err()
+    }
+}

@@ -1,0 +1,87 @@
+namespace onnxrt
+
+test "per-batch cache writes wrap independently of head and feature axes" {
+    let x = zeros(.Int32, [2, 2, 3, 1])?
+    let updates = Tensor.from_ints(.Int32, [2, 2, 2, 1], [1, 2, 3, 4, 5, 6, 7, 8])?
+    let indices = Tensor.from_ints(.Int64, [2], [2, 4])?
+    let n = Node { op: "TensorScatter", attrs: [Attribute { name: "mode", text: "circular" }] }
+    let y = kernel_test(n.clone(), [x.clone(), updates.clone(), indices.clone()], 1)?
+    assert y[0].i == [2, 0, 1, 4, 0, 3, 0, 5, 6, 0, 7, 8]
+    n.attrs.clear()
+    assert (try kernel_test(move n, [move x, move updates, move indices], 1)).is_err()
+}
+
+test "unique columns in first appearance order retain exact large integer keys" {
+    let x = Tensor.from_ints(.Int64, [2, 4], [
+        9007199254740993, 9007199254740992, 9007199254740993, 9007199254740993, 0, 0, 0, 1,
+    ])?
+    let node = Node { op: "Unique", attrs: [
+        Attribute { name: "axis", int_value: -1 }, Attribute { name: "sorted", int_value: 0 },
+    ] }
+    let y = kernel_test(move node, [move x], 4)?
+    assert y[0].dims == [2, 3]
+    assert y[0].i == [9007199254740993, 9007199254740992, 9007199254740993, 0, 0, 1]
+    assert y[1].i == [0, 1, 3]
+    assert y[2].i == [0, 1, 0, 2]
+    assert y[3].i == [2, 1, 1]
+}
+
+test "complex Fourier transform round trips composite and prime lengths" {
+    let lengths: Vec<u64> = [1, 5, 12, 35]
+    for len in lengths {
+        let v = zeros(.Double, [2, len, 2])?
+        for j in 0..v.len() { v.f[j] = (j % 7).to_f64() - 3.0 }
+        let forward = Node { op: "DFT", version: 20 }
+        let inverse = Node { op: "DFT", version: 20, attrs: [Attribute { name: "inverse", int_value: 1 }] }
+        let spectrum = kernel_test(move forward, [v.clone()], 1)?
+        let result = kernel_test(move inverse, move spectrum, 1)?
+        for j in 0..v.len() { assert (result[0].f[j] - v.f[j]).abs() < 1e-12 }
+    }
+}
+
+test "one-sided DFT pads each signal with zeros and rejects complex input" {
+    let signal = Tensor.from_floats(.Float, [2, 1, 1], [2.0, -3.0])?
+    let n = Node { op: "DFT", version: 20, attrs: [Attribute { name: "onesided", int_value: 1 }] }
+    let out = kernel_test(n.clone(), [move signal, Tensor.from_ints(.Int64, [], [4])?], 1)?
+    assert out[0].dims == [2, 3, 2]
+    assert out[0].f == [2.0, 0.0, 2.0, 0.0, 2.0, 0.0, -3.0, 0.0, -3.0, 0.0, -3.0, 0.0]
+    assert (try kernel_test(move n, move out, 1)).is_err()
+}
+
+test "STFT windowing overlaps frames and validates the step" {
+    let signal = Tensor.from_floats(.Double, [1, 3, 1], [1.0, 2.0, 4.0])?
+    let window = Tensor.from_floats(.Double, [2], [0.0, 1.0])?
+    let step = Tensor.from_ints(.Int64, [], [1])?
+    let out = kernel_test(Node { op: "STFT" }, [signal.clone(), step.clone(), window.clone()], 1)?
+    assert out[0].dims == [1, 2, 2, 2]
+    assert out[0].f[0] == 2.0 && out[0].f[4] == 4.0
+    step.i[0] = 0
+    assert (try kernel_test(Node { op: "STFT" }, [move signal, move step, move window], 1)).is_err()
+}
+
+test "Col2Im sums overlapping pixels" {
+    let x = Tensor.from_floats(.Float, [1, 2, 2], [1.0, 2.0, 3.0, 4.0])?
+    let image = Tensor.from_ints(.Int64, [2], [1, 3])?
+    let kernel = Tensor.from_ints(.Int64, [2], [1, 2])?
+    let result = kernel_test(Node { op: "Col2Im" }, [move x, move image, move kernel], 1)?
+    assert result[0].f == [1.0, 5.0, 4.0]
+}
+
+test "fractional deformable offsets interpolate with zero padding" {
+    let x = Tensor.from_floats(.Float, [1, 1, 2, 2], [1.0, 3.0, 5.0, 7.0])?
+    let k = Tensor.from_floats(.Float, [1, 1, 1, 1], [1.0])?
+    let offset = Tensor.from_floats(.Float, [1, 2, 2, 2], Vec.filled(8, 0.5))?
+    let y = kernel_test(Node { op: "DeformConv" }, [move x, move k, move offset], 1)?
+    assert y[0].f == [4.0, 2.5, 3.0, 1.75]
+}
+
+test "FusedConv applies residual before clipping" {
+    let x = Tensor.from_floats(.Float, [1, 1, 3], [-3.0, 0.0, 5.0])?
+    let k = Tensor.from_floats(.Float, [1, 1, 1], [1.0])?
+    let z = Tensor.from_floats(.Float, [1, 1, 3], [2.0, 2.0, 2.0])?
+    let n = Node { op: "com.microsoft.FusedConv", attrs: [
+        Attribute { name: "activation", text: "Clip" }, Attribute { name: "activation_params", floats: [0.0, 6.0] },
+    ] }
+    let y = kernel_test(move n, [move x, move k, Tensor {}, move z], 1)?
+    assert y[0].f == [0.0, 2.0, 6.0]
+}

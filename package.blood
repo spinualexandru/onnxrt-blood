@@ -1,0 +1,6 @@
+Package {
+    name: "onnxrt"
+    version: "0.1.0"
+    entry: "onnxrt.main"
+    deps: [Dep { name: "proto", source: .Blood }, Dep { name: "blas", source: .Blood }]
+}

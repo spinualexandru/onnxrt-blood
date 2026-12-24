@@ -1,0 +1,266 @@
+namespace onnxrt
+
+priv fn bit(flag: bool) -> i64 { if flag { 1 } else { 0 } }
+
+priv fn sigmoid(x: f64) -> f64 {
+    if x >= 0.0 { return 1.0 / (1.0 + (-x).exp()) }
+    let t = x.exp()
+    t / (1.0 + t)
+}
+
+priv fn softplus(x: f64) -> f64 {
+    std.f64.max(0.0, x) + (-x.abs()).exp().log1p()
+}
+
+priv fn unary(n: Node, x: Tensor) -> Tensor fails { Error } {
+    let op = n.op
+    let pred = op == "IsNaN" || op == "IsInf" || op == "Not"
+    let y = zeros(if pred { .Bool } else { x.dtype }, x.dims.clone())?
+    let alpha = float_attr(n, "alpha", match op {
+        "LeakyRelu" => 0.01, "HardSigmoid" => 0.2, "Selu" => 1.6732631921768188, _ => 1.0,
+    })
+    let beta = float_attr(n, "beta", 0.5)
+    let gamma = float_attr(n, "gamma", 1.0507010221481323)
+    let bias = float_attr(n, "bias", 0.0)
+    let threshold = float_attr(n, "lambd", 0.5)
+    let approx = text_attr(n, "approximate", "none") == "tanh"
+    let negative = int_attr(n, "detect_negative", 1) != 0
+    let positive = int_attr(n, "detect_positive", 1) != 0
+    if op == "Not" && !(x.dtype is .Bool) { fail problem("Not requires boolean data") }
+    if op == "IsNaN" || op == "IsInf" { require_float(x)? }
+    if op == "Celu" && alpha == 0.0 { fail problem("Celu alpha cannot be zero") }
+    for j in 0..x.f.len() {
+        let v = x.f[j]
+        if pred {
+            y.i[j] = if op == "IsNaN" { bit(v.is_nan()) } else {
+                bit(v.is_infinite() && (if v < 0.0 { negative } else { positive }))
+            }
+            continue
+        }
+        y.f[j] = match op {
+            "Relu" => if v < 0.0 { 0.0 } else { v },
+            "Sigmoid" => sigmoid(v),
+            "Tanh" => v.tanh(),
+            "Sqrt" => v.sqrt(),
+            "Neg" => -v,
+            "Exp" => v.exp(),
+            "Log" => v.ln(),
+            "Abs" => v.abs(),
+            "Erf" => v.erf(),
+            "Reciprocal" => 1.0 / v,
+            "Sin" => v.sin(), "Cos" => v.cos(), "Tan" => v.tan(),
+            "Asin" => v.asin(), "Acos" => v.acos(), "Atan" => v.atan(),
+            "Sinh" => v.sinh(), "Cosh" => v.cosh(),
+            "Asinh" => (v.abs() + v.hypot(1.0)).ln().copysign(v),
+            "Acosh" => (v + (v - 1.0).sqrt() * (v + 1.0).sqrt()).ln(),
+            "Atanh" => 0.5 * (v.log1p() - (-v).log1p()),
+            "Round" => v.round_ties_even(), "Ceil" => v.ceil(), "Floor" => v.floor(),
+            "Sign" => if v == 0.0 { 0.0 } else { v.signum() },
+            "Softplus" => softplus(v),
+            "Softsign" => v / (1.0 + v.abs()),
+            "HardSigmoid" => (alpha * v + beta).clamp(0.0, 1.0),
+            "HardSwish" => v * (v / 6.0 + 0.5).clamp(0.0, 1.0),
+            "Swish" => v * sigmoid(alpha * v),
+            "Mish" => v * softplus(v).tanh(),
+            "Gelu" => if approx {
+                0.5 * v * (1.0 + (0.7978845608028654 * (v + 0.044715 * v * v * v)).tanh())
+            } else { 0.5 * v * (1.0 + (v / 1.4142135623730951).erf()) },
+            "Elu" => if v < 0.0 { alpha * v.expm1() } else { v },
+            "Selu" => gamma * (if v < 0.0 { alpha * v.expm1() } else { v }),
+            "Celu" => if v < 0.0 { alpha * (v / alpha).expm1() } else { v },
+            "LeakyRelu" => if v < 0.0 { alpha * v } else { v },
+            "ThresholdedRelu" => if v > alpha { v } else { 0.0 },
+            "Shrink" => if v < -threshold { v + bias } else if v > threshold { v - bias } else { 0.0 },
+            _ => fail problem("invalid floating point unary operation"),
+        }
+    }
+    for j in 0..x.i.len() {
+        let v = x.i[j]
+        let z: i64 = match op {
+            "Relu" => if x.dtype is .UInt64 { v } else { std.num.max(0, v) },
+            "Abs" => if x.dtype is .UInt64 { v } else { v.unsigned_abs().cast_signed() },
+            "Neg" => v.wrapping_mul(-1),
+            "Not" => bit(v == 0),
+            "BitwiseNot" => v ^ -1,
+            "Sign" => if x.dtype is .UInt64 { bit(v != 0) } else if v > 0 { 1 } else if v < 0 { -1 } else { 0 },
+            "Shrink" => if v.to_f64() < -threshold { (v.to_f64() + bias).to_i64() }
+                else if v.to_f64() > threshold { (v.to_f64() - bias).to_i64() } else { 0 },
+            _ => fail problem("unsupported integer unary operation"),
+        }
+        y.i[j] = narrow_int(y.dtype, z)
+    }
+    y
+}
+
+priv fn cast_tensor(x: Tensor, dtype: DType) -> Tensor fails { Error } {
+    let y = zeros(dtype, x.dims.clone())?
+    for j in 0..x.len() {
+        if dtype.is_float() {
+            y.f[j] = narrow_float(dtype, as_float(x, j))
+        } else if dtype is .Bool {
+            y.i[j] = bit(truth(x, j))
+        } else if !x.dtype.is_float() {
+            y.i[j] = narrow_int(dtype, x.i[j])
+        } else {
+            let v = x.f[j].trunc()
+            if !v.is_finite() || v < -9223372036854775808.0 || v >= 18446744073709551616.0 {
+                fail problem("float outside integer conversion range")
+            }
+            if v >= 9223372036854775808.0 {
+                y.i[j] = narrow_int(dtype, v.to_u64().cast_signed())
+            } else { y.i[j] = narrow_int(dtype, v.to_i64()) }
+        }
+    }
+    y
+}
+
+priv fn clip(n: Node, a: Vec<view Tensor>) -> Tensor fails { Error } {
+    let x = a[0]
+    for j in 1..3 {
+        if present(n, j) {
+            same_type(x, a[j])?
+            if a[j].len() != 1 { fail problem("Clip bounds must be scalars") }
+        }
+    }
+    let y = x.to_owned()
+    if x.dtype.is_float() {
+        let lo = if present(n, 1) { a[1].f[0] } else { float_attr(n, "min", std.f64.NEG_INFINITY) }
+        let hi = if present(n, 2) { a[2].f[0] } else { float_attr(n, "max", std.f64.INFINITY) }
+        for v in mut y.f { v = std.f64.minimum(hi, std.f64.maximum(v, lo)) }
+    } else if x.dtype is .UInt64 {
+        let lo = if present(n, 1) { a[1].i[0].cast_unsigned() } else { 0 }
+        let hi = if present(n, 2) { a[2].i[0].cast_unsigned() } else { std.u64.MAX }
+        for v in mut y.i { v = std.num.min(hi, std.num.max(v.cast_unsigned(), lo)).cast_signed() }
+    } else {
+        let lo = if present(n, 1) { a[1].i[0] } else { std.i64.MIN }
+        let hi = if present(n, 2) { a[2].i[0] } else { std.i64.MAX }
+        for v in mut y.i { v = std.num.min(hi, std.num.max(v, lo)) }
+    }
+    y
+}
+
+priv fn integer_binary(op: str, a: i64, b: i64, t: DType, fmod: bool, right: bool) -> i64 fails { Error } {
+    let u = a.cast_unsigned()
+    let v = b.cast_unsigned()
+    let unsigned = t is .UInt64
+    match op {
+        "Add" | "Sum" => a.wrapping_add(b),
+        "Sub" => a.wrapping_sub(b),
+        "Mul" => a.wrapping_mul(b),
+        "Div" | "Mod" => {
+            if b == 0 { fail problem("integer division by zero") }
+            if unsigned { return (if op == "Div" { u / v } else { u % v }).cast_signed() }
+            if a == std.i64.MIN && b == -1 { return if op == "Div" { a } else { 0 } }
+            if op == "Div" { a / b } else if fmod { a % b } else { a.rem_floor(b) }
+        },
+        "Max" => if unsigned { std.num.max(u, v).cast_signed() } else { std.num.max(a, b) },
+        "Min" => if unsigned { std.num.min(u, v).cast_signed() } else { std.num.min(a, b) },
+        "BitwiseAnd" | "And" => a & b,
+        "BitwiseOr" | "Or" => a | b,
+        "BitwiseXor" | "Xor" => a ^ b,
+        "BitShift" => if v >= byte_width(t) * 8 { 0 } else if right { (u >> v).cast_signed() } else { (u << v).cast_signed() },
+        _ => fail problem("unsupported integer binary operation"),
+    }
+}
+
+priv fn compare(op: str, eq: bool, lt: bool, gt: bool) -> i64 {
+    match op {
+        "Equal" => bit(eq), "Less" => bit(lt), "Greater" => bit(gt),
+        "LessOrEqual" => bit(lt || eq), _ => bit(gt || eq),
+    }
+}
+
+priv fn binary(n: Node, x: Tensor, w: Tensor) -> Tensor fails { Error } {
+    let op = n.op
+    if op != "Pow" { same_type(x, w)? }
+    let pred = op == "Equal" || op == "Less" || op == "Greater" || op == "LessOrEqual" || op == "GreaterOrEqual"
+    // PRelu before opset 7 aligns a slope vector with the channel axis.
+    let slope = w.dims.clone()
+    if op == "PRelu" && n.version < 7 && slope.len() == 1 && x.dims.len() > 2 {
+        while slope.len() + 1 < x.dims.len() { slope.push(1) }
+    }
+    let shape = broadcast(x.dims, slope)?
+    let sx = aligned(x.dims, shape)?
+    let sw = aligned(slope, shape)?
+    let same_x = x.dims == shape
+    let same_w = slope == shape
+    let y = zeros(if pred { .Bool } else { x.dtype }, move shape)?
+    let fmod = int_attr(n, "fmod", 0) != 0
+    let right = text_attr(n, "direction", "LEFT") == "RIGHT"
+    for j in 0..y.len() {
+        let l = if same_x { j } else { offset(j, y.dims, sx) }
+        let r = if same_w { j } else { offset(j, y.dims, sw) }
+        if x.dtype.is_float() {
+            let a = x.f[l]
+            let b = as_float(w, r)
+            if pred {
+                y.i[j] = compare(op, a == b, a < b, a > b)
+                continue
+            }
+            y.f[j] = match op {
+                "Add" | "Sum" | "Mean" => a + b,
+                "Mul" => a * b,
+                "Div" => a / b,
+                "Sub" => a - b,
+                "Max" => std.f64.maximum(a, b),
+                "Min" => std.f64.minimum(a, b),
+                "Pow" => a.pow(b),
+                "PRelu" => if a < 0.0 { a * b } else { a },
+                "Mod" => if fmod { a - (a / b).trunc() * b } else { a - (a / b).floor() * b },
+                _ => fail problem("unsupported floating point binary operation"),
+            }
+        } else if pred {
+            let a = x.i[l]
+            let b = w.i[r]
+            if x.dtype is .UInt64 {
+                let u = a.cast_unsigned()
+                let v = b.cast_unsigned()
+                y.i[j] = compare(op, u == v, u < v, u > v)
+            } else { y.i[j] = compare(op, a == b, a < b, a > b) }
+        } else if op == "Pow" && !w.dtype.is_float() && (w.dtype is .UInt64 || w.i[r] >= 0) {
+            let base = x.i[l]
+            let exponent = w.i[r].cast_unsigned()
+            let value: i64 = 1
+            while exponent > 0 {
+                if exponent & 1 != 0 { value = value.wrapping_mul(base) }
+                exponent >>= 1
+                base = base.wrapping_mul(base)
+            }
+            y.i[j] = narrow_int(y.dtype, value)
+        } else if op == "Pow" {
+            let power = as_float(x, l).pow(as_float(w, r))
+            if !power.is_finite() || power < -9223372036854775808.0 || power >= 9223372036854775808.0 {
+                fail problem("integer power out of range")
+            }
+            y.i[j] = narrow_int(y.dtype, power.to_i64())
+        } else {
+            y.i[j] = narrow_int(y.dtype, integer_binary(op, x.i[l], w.i[r], x.dtype, fmod, right)?)
+        }
+    }
+    y
+}
+
+priv fn variadic(n: Node, a: Vec<view Tensor>) -> Tensor fails { Error } {
+    if n.op == "Mean" { require_float(a[0])? }
+    let y = a[0].to_owned()
+    for j in 1..n.sources.len() { y = binary(n, y, a[j])? }
+    if n.op == "Mean" {
+        for v in mut y.f { v /= n.sources.len().to_f64() }
+    }
+    y
+}
+
+priv fn where_tensor(a: Vec<view Tensor>) -> Tensor fails { Error } {
+    if !(a[0].dtype is .Bool) { fail problem("Where condition must be boolean") }
+    same_type(a[1], a[2])?
+    let shape = broadcast(a[0].dims, broadcast(a[1].dims, a[2].dims)?)?
+    let sc = aligned(a[0].dims, shape)?
+    let sx = aligned(a[1].dims, shape)?
+    let sy = aligned(a[2].dims, shape)?
+    let z = zeros(a[1].dtype, shape.clone())?
+    for j in 0..z.len() {
+        if truth(a[0], offset(j, shape, sc)) { copy_at(mut z, j, a[1], offset(j, shape, sx)) }
+        else { copy_at(mut z, j, a[2], offset(j, shape, sy)) }
+    }
+    z
+}

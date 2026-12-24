@@ -1,0 +1,187 @@
+namespace onnxrt
+
+// A rank-three input packs all heads in its last dimension. The four
+// dimensional form keeps heads before sequence and can be indexed directly.
+@derive(Copy)
+priv struct Heads {
+    batch: u64
+    heads: u64
+    length: u64
+    width: u64
+    packed: bool
+}
+
+priv fn heads(x: Tensor, number: i64) -> Heads fails { Error } {
+    require_float(x)?
+    let d = x.dims
+    if d.len() == 4 && d[1] > 0 && d[3] > 0 {
+        return Heads { batch: d[0], heads: d[1], length: d[2], width: d[3], packed: false }
+    }
+    if d.len() != 3 || number <= 0 || d[2] == 0 || d[2] % number.to_u64() != 0 {
+        fail problem("invalid attention head dimensions $d")
+    }
+    Heads { batch: d[0], heads: number.to_u64(), length: d[1], width: d[2] / number.to_u64(), packed: true }
+}
+
+priv fn head_start(d: Heads, b: u64, h: u64, pos: u64) -> u64 {
+    if d.packed { ((b * d.length + pos) * d.heads + h) * d.width }
+    else { ((b * d.heads + h) * d.length + pos) * d.width }
+}
+
+priv fn cache_length(x: Tensor, layout: Heads, past: Tensor) -> u64 fails { Error } {
+    if past.dtype is .Undefined { return 0 }
+    same_type(x, past)?
+    let d = past.dims
+    if d.len() != 4 || d[0] != layout.batch || d[1] != layout.heads || d[3] != layout.width {
+        fail problem("incompatible attention cache")
+    }
+    d[2]
+}
+
+priv fn append_cache(x: Tensor, d: Heads, past: Tensor, old: u64) -> Tensor fails { Error } {
+    let len = old + d.length
+    let y = zeros(x.dtype, [d.batch, d.heads, len, d.width])?
+    for j in 0..y.len() {
+        let row = j / d.width
+        let pos = row % len
+        let group = row / len
+        let k = j % d.width
+        if pos < old { y.f[j] = past.f[(group * old + pos) * d.width + k] }
+        else { y.f[j] = x.f[head_start(d, group / d.heads, group % d.heads, pos - old) + k] }
+    }
+    y
+}
+
+priv fn attention(n: Node, a: Vec<view Tensor>) -> Vec<Tensor> fails { Error } {
+    let q = heads(a[0], int_attr(n, "q_num_heads", 0))?
+    let k = heads(a[1], int_attr(n, "kv_num_heads", 0))?
+    let v = heads(a[2], int_attr(n, "kv_num_heads", 0))?
+    same_type(a[0], a[1])?
+    same_type(a[0], a[2])?
+    if q.batch != k.batch || k.batch != v.batch || k.length != v.length || k.width != q.width ||
+        k.heads != v.heads || q.heads % k.heads != 0 || q.packed != k.packed || k.packed != v.packed {
+        fail problem("incompatible query, key and value shapes")
+    }
+    let old = cache_length(a[1], k, a[4])?
+    if present(n, 4) != present(n, 5) || cache_length(a[2], v, a[5])? != old {
+        fail problem("key and value cache lengths differ")
+    }
+    let keys = append_cache(a[1], k, a[4], old)?
+    let values = append_cache(a[2], v, a[5], old)?
+    let len = old + k.length
+    let scale = float_attr(n, "scale", 1.0 / q.width.to_f64().sqrt())
+    let causal = int_attr(n, "is_causal", 0) != 0
+    let cap = float_attr(n, "softcap", 0.0)
+    let mode = int_attr(n, "qk_matmul_output_mode", 0)
+    let scores_shape: Vec<u64> = [q.batch, q.heads, q.length, len]
+    let save = n.targets.len() > 3 && n.targets[3] != 0
+    let scores = if save { zeros(a[0].dtype, scores_shape.clone())? } else { Tensor {} }
+    let mask_steps: Vec<u64> = []
+    let mask_len = len
+    if present(n, 3) {
+        let mask = a[3]
+        if !(mask.dtype is .Bool) { require_float(mask)? }
+        let target = scores_shape.clone()
+        if !mask.dims.is_empty() {
+            let last = mask.dims[mask.dims.len() - 1]
+            if last < len && last != 1 { mask_len = last; target[3] = last }
+        }
+        mask_steps = aligned(mask.dims, target)?
+    }
+    if present(n, 6) {
+        require_indices(a[6])?
+        if a[6].len() != q.batch { fail problem("nonpad_kv_seqlen must have one length per batch") }
+    }
+    let output = Heads { width: v.width, ..q }
+    let shape: Vec<u64> = if q.packed { [q.batch, q.length, q.heads * v.width] }
+        else { [q.batch, q.heads, q.length, v.width] }
+    let y = zeros(a[0].dtype, move shape)?
+    // Keep only one score row unless the graph explicitly fetches QK.
+    let row = Vec.filled<f64>(len, 0.0)
+    for line in 0..y.len() / v.width {
+        let b = line / q.length / q.heads
+        let h = line / q.length % q.heads
+        let pos = line % q.length
+        let query = head_start(q, b, h, pos)
+        let group = b * k.heads + h / (q.heads / k.heads)
+        let peak = std.f64.NEG_INFINITY
+        for j in 0..len {
+            let src = (group * len + j) * q.width
+            let dot: f64 = 0.0
+            for z in 0..q.width { dot += a[0].f[query + z] * keys.f[src + z] }
+            let raw = dot * scale
+            let score = raw
+            if (causal && j > old + pos) || j >= mask_len || (present(n, 6) && j.to_i64() >= a[6].i[b]) {
+                score = std.f64.NEG_INFINITY
+            } else if present(n, 3) {
+                let p = b * mask_steps[0] + h * mask_steps[1] + pos * mask_steps[2] + j * mask_steps[3]
+                if a[3].dtype is .Bool {
+                    if !truth(a[3], p) { score = std.f64.NEG_INFINITY }
+                } else { score += a[3].f[p] }
+            }
+            row[j] = if cap > 0.0 { cap * (score / cap).tanh() } else { score }
+            if save {
+                // ORT exposes the lowest finite float in the optional biased
+                // QK output at causal mask positions. Keep -inf for softmax.
+                let biased = if causal && j > old + pos && a[0].dtype is .Float {
+                    -std.f32.MAX.to_f64()
+                } else { score }
+                scores.f[line * len + j] = if mode == 0 { raw } else if mode == 1 { biased } else { row[j] }
+            }
+            peak = std.f64.max(peak, row[j])
+        }
+        if peak == std.f64.NEG_INFINITY { continue }
+        let sum: f64 = 0.0
+        for j in 0..len {
+            row[j] = (row[j] - peak).exp()
+            sum += row[j]
+        }
+        let dst = head_start(output, b, h, pos)
+        for j in 0..len {
+            let prob = row[j] / sum
+            if save && mode == 3 { scores.f[line * len + j] = prob }
+            let src = (group * len + j) * v.width
+            for z in 0..v.width { y.f[dst + z] += prob * values.f[src + z] }
+        }
+    }
+    [move y, move keys, move values, move scores]
+}
+
+priv fn rotary(n: Node, a: Vec<view Tensor>) -> Tensor fails { Error } {
+    let x = a[0]
+    let d = heads(x, int_attr(n, "num_heads", 0))?
+    let interleaved = int_attr(n, "interleaved", 0) != 0
+    let selected = int_attr(n, "rotary_embedding_dim", 0)
+    if selected < 0 || selected > d.width.to_i64() { fail problem("invalid rotary_embedding_dim") }
+    let width = if selected == 0 { d.width } else { selected.to_u64() }
+    let half = width / 2
+    require_float(a[1])?
+    require_float(a[2])?
+    if width % 2 != 0 || a[1].dims != a[2].dims || a[1].dims.is_empty() ||
+        a[1].dims[a[1].dims.len() - 1] != half { fail problem("invalid sine or cosine cache shape") }
+    if present(n, 3) {
+        require_indices(a[3])?
+        if a[3].len() != d.batch * d.length { fail problem("invalid position_ids shape") }
+    }
+    let y = x.to_owned()
+    for b in 0..d.batch {
+        for p in 0..d.length {
+            let index = b * d.length + p
+            let id = if present(n, 3) { a[3].i[index] } else { index.to_i64() }
+            if id < 0 || id.to_u64() >= a[1].len() / half { fail problem("position outside cache") }
+            for h in 0..d.heads {
+                let base = head_start(d, b, h, p)
+                for k in 0..half {
+                    let i = base + (if interleaved { k * 2 } else { k })
+                    let j = i + (if interleaved { 1 } else { half })
+                    let cache = id.to_u64() * half + k
+                    let c = a[1].f[cache]
+                    let s = a[2].f[cache]
+                    y.f[i] = c * x.f[i] - s * x.f[j]
+                    y.f[j] = s * x.f[i] + c * x.f[j]
+                }
+            }
+        }
+    }
+    y
+}

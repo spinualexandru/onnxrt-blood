@@ -1,0 +1,239 @@
+/// ModelProto to an owned graph. Unknown metadata fields are skipped by the
+/// wire reader. Unknown execution features are rejected explicitly.
+namespace onnxrt
+
+@derive(Show)
+pub struct ValueInfo {
+    pub name: str = ""
+    pub dtype: DType = .Undefined
+    pub known_rank: bool = false
+    /// -1 denotes a dynamic dimension. The corresponding symbol may be empty.
+    pub dims: Vec<i64> = []
+    pub symbols: Vec<str> = []
+    pub has_default: bool = false
+}
+
+priv struct Attribute {
+    name: str = ""
+    int_value: i64 = 0
+    float_value: f64 = 0.0
+    text: str = ""
+    strings: Vec<str> = []
+    ints: Vec<i64> = []
+    floats: Vec<f32> = []
+    tensor: Tensor = Tensor {}
+    graph: Vec<u8> = []
+}
+
+priv struct Node {
+    kernel: Kernel = .Identity
+    name: str = ""
+    op: str = ""
+    version: i64 = 0
+    inputs: Vec<str> = []
+    outputs: Vec<str> = []
+    attrs: Vec<Attribute> = []
+    sources: Vec<u64> = []
+    targets: Vec<u64> = []
+    release: Vec<u64> = []
+    bodies: Vec<InferenceSession> = []
+    captures: Vec<str> = []
+}
+
+priv struct Graph {
+    name: str = ""
+    inputs: Vec<ValueInfo> = []
+    outputs: Vec<ValueInfo> = []
+    weights: Vec<(str, Tensor)> = []
+    nodes: Vec<Node> = []
+}
+
+priv fn attr(n: Node, key: str) -> Option<view Attribute> {
+    for a in n.attrs {
+        if a.name == key { return .Some(a) }
+    }
+    .None
+}
+
+priv fn int_attr(n: Node, key: str, fallback: i64) -> i64 {
+    if attr(n, key) is .Some(a) { return a.int_value }
+    fallback
+}
+
+priv fn float_attr(n: Node, key: str, fallback: f64) -> f64 {
+    if attr(n, key) is .Some(a) { return a.float_value }
+    fallback
+}
+
+priv fn text_attr(n: Node, key: str, fallback: str) -> str {
+    if attr(n, key) is .Some(a) { return a.text.clone() }
+    fallback.clone()
+}
+
+priv fn ints_attr(n: Node, key: str) -> Vec<i64> {
+    if attr(n, key) is .Some(a) { return a.ints.clone() }
+    []
+}
+
+priv fn parse_attribute(data: [u8], blobs: Map<str, Vec<u8>>) -> Attribute fails { Error, proto.Error } {
+    let a = Attribute {}
+    let r = reader(data)?
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => a.name = r.string(data, f)?,
+            2 => a.float_value = r.float(data, f)?.to_f64(),
+            3 => a.int_value = r.int64(data, f)?,
+            4 => a.text = r.string(data, f)?,
+            5 => {
+                let (_, t) = parse_tensor(r.bytes_view(data, f)?, blobs)?
+                a.tensor = move t
+            },
+            7 => r.read_repeated_float(data, f, mut a.floats)?,
+            8 => r.read_repeated_int64(data, f, mut a.ints)?,
+            9 => a.strings.push(r.string(data, f)?),
+            6 => a.graph = r.bytes(data, f)?,
+            10 | 11 | 14 | 15 | 21 | 22 | 23 => fail problem("unsupported AttributeProto field ${f.number()}"),
+            _ => (),
+        }
+    }
+    if a.name.is_empty() { fail problem("attribute with no name") }
+    a
+}
+
+priv fn parse_node(data: [u8], blobs: Map<str, Vec<u8>>) -> Node fails { Error, proto.Error } {
+    let n = Node {}
+    let r = reader(data)?
+    let domain = ""
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => n.inputs.push(r.string(data, f)?),
+            2 => n.outputs.push(r.string(data, f)?),
+            3 => n.name = r.string(data, f)?,
+            4 => n.op = r.string(data, f)?,
+            5 => {
+                let a = parse_attribute(r.bytes_view(data, f)?, blobs)?
+                if attr(n, a.name).is_some() { fail problem("duplicate attribute '${a.name}'") }
+                n.attrs.push(move a)
+            },
+            7 => domain = r.string(data, f)?,
+            _ => (),
+        }
+    }
+    if domain == "com.microsoft" { n.op = "$domain.${n.op}" }
+    else if !domain.is_empty() && domain != "ai.onnx" {
+        fail problem("unsupported operator $domain.${n.op}")
+    }
+    if n.op.is_empty() || n.outputs.is_empty() { fail problem("node missing operator or output") }
+    n
+}
+
+priv fn parse_shape(data: [u8], mut info: ValueInfo) fails { Error, proto.Error } {
+    let r = reader(data)?
+    info.known_rank = true
+    while r.next(data)? is .Some(f) {
+        if f.number() != 1 { continue }
+        let dim = r.bytes_view(data, f)?
+        let d = reader(dim)?
+        let value: i64 = -1
+        let symbol = ""
+        while d.next(dim)? is .Some(k) {
+            if k.number() == 1 { value = d.int64(dim, k)? }
+            if k.number() == 2 { symbol = d.string(dim, k)? }
+        }
+        if info.dims.len() >= MAX_RANK { fail problem("rank limit exceeded in ValueInfo") }
+        info.dims.push(value)
+        info.symbols.push(move symbol)
+    }
+}
+
+priv fn parse_type(data: [u8], mut info: ValueInfo) fails { Error, proto.Error } {
+    let r = reader(data)?
+    while r.next(data)? is .Some(f) {
+        if f.number() != 1 { continue }
+        let t = r.bytes_view(data, f)?
+        let tr = reader(t)?
+        while tr.next(t)? is .Some(k) {
+            match k.number() {
+                1 => info.dtype = DType.from_code(tr.int64(t, k)?)?,
+                2 => parse_shape(tr.bytes_view(t, k)?, mut info)?,
+                _ => (),
+            }
+        }
+    }
+    if info.dtype is .Undefined { fail problem("expected a dense tensor type for '${info.name}'") }
+}
+
+priv fn parse_info(data: [u8], nested: bool) -> ValueInfo fails { Error, proto.Error } {
+    let r = reader(data)?
+    let info = ValueInfo {}
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => info.name = r.string(data, f)?,
+            2 => parse_type(r.bytes_view(data, f)?, mut info)?,
+            _ => (),
+        }
+    }
+    if info.name.is_empty() || (!nested && info.dtype is .Undefined) { fail problem("missing graph I/O name or type") }
+    info
+}
+
+priv fn parse_graph(data: [u8], blobs: Map<str, Vec<u8>>, nested: bool) -> Graph fails { Error, proto.Error } {
+    let g = Graph {}
+    let r = reader(data)?
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => g.nodes.push(parse_node(r.bytes_view(data, f)?, blobs)?),
+            2 => g.name = r.string(data, f)?,
+            5 => g.weights.push(parse_tensor(r.bytes_view(data, f)?, blobs)?),
+            11 => g.inputs.push(parse_info(r.bytes_view(data, f)?, nested)?),
+            12 => g.outputs.push(parse_info(r.bytes_view(data, f)?, nested)?),
+            15 => fail problem("sparse initializers are unsupported"),
+            _ => (),
+        }
+    }
+    if g.outputs.is_empty() { fail problem("graph has no outputs") }
+    g
+}
+
+priv fn parse_opset(data: [u8]) -> i64 fails { proto.Error } {
+    let r = reader(data)?
+    let domain = ""
+    let version: i64 = 0
+    while r.next(data)? is .Some(f) {
+        if f.number() == 1 { domain = r.string(data, f)? }
+        if f.number() == 2 { version = r.int64(data, f)? }
+    }
+    if domain.is_empty() || domain == "ai.onnx" { version } else { 0 }
+}
+
+priv fn parse_model(data: [u8], blobs: Map<str, Vec<u8>>) -> (Graph, i64, i64) fails { Error, proto.Error } {
+    let r = reader(data)?
+    let version: i64 = 0
+    let ir: i64 = 0
+    let graph: Option<proto.Field> = .None
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => ir = r.int64(data, f)?,
+            7 => {
+                if graph.is_some() { fail problem("multiple graphs in ModelProto") }
+                graph = .Some(f)
+            },
+            8 => {
+                let v = parse_opset(r.bytes_view(data, f)?)?
+                if v != 0 { version = v }
+            },
+            _ => (),
+        }
+    }
+    let .Some(field) = graph else { fail problem("missing graph in ModelProto") }
+    if ir < 3 || ir > 13 { fail problem("unsupported ONNX IR version $ir") }
+    if version == 0 { fail problem("model is missing the default ONNX opset import") }
+    if version != 1 && (version < 6 || version > 25) { fail problem("unsupported ONNX opset $version (expected 6–25)") }
+    let g = parse_graph(r.bytes_view(data, field)?, blobs, false)?
+    if version == 1 {
+        for node in g.nodes {
+            if node.op != "Not" { fail problem("only Not is implemented at opset 1") }
+        }
+    }
+    (move g, version, ir)
+}

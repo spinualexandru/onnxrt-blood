@@ -1,0 +1,59 @@
+namespace onnxrt
+
+// Lexicographic order of two strided slices. NaNs sort last and distinct
+// NaN occurrences are separate groups.
+priv fn slice_order(x: Tensor, width: u64, inner: u64, l: u64, r: u64) -> Ordering {
+    for j in 0..x.len() / width {
+        let base = j / inner * width * inner + j % inner
+        let a = base + l * inner
+        let b = base + r * inner
+        if greater_at(x, a, b) { return .Greater }
+        if greater_at(x, b, a) { return .Less }
+        if x.dtype.is_float() {
+            if x.f[a].is_nan() { return if x.f[b].is_nan() { l.cmp(r) } else { .Greater } }
+            if x.f[b].is_nan() { return .Less }
+        }
+    }
+    .Equal
+}
+
+priv fn unique_values(n: Node, x: Tensor) -> Vec<Tensor> fails { Error } {
+    let shape: Vec<u64> = if attr(n, "axis").is_none() { [x.len()] } else { x.dims.clone() }
+    let axis = axis_index(int_attr(n, "axis", 0), shape.len())?
+    let width = shape[axis]
+    let inner = product(shape.view_of()[axis + 1..shape.len()])
+    let order: Vec<u64> = [j for j in 0..width]
+    order.sort_by { l, r =>
+        let cmp = slice_order(x, width, inner, l, r)
+        if cmp is .Equal { l.cmp(r) } else { cmp }
+    }
+    let first: Vec<u64> = []
+    let counts: Vec<i64> = []
+    let group = Vec.filled<u64>(width, 0)
+    for k in 0..width {
+        let j = order[k]
+        if k == 0 || !(slice_order(x, width, inner, order[k - 1], j) is .Equal) {
+            first.push(j)
+            counts.push(0)
+        }
+        let id = first.len() - 1
+        counts[id] += 1
+        group[j] = id
+    }
+    let size = first.len()
+    let ids: Vec<u64> = [j for j in 0..size]
+    if int_attr(n, "sorted", 1) == 0 { ids.sort_by { l, r => first[l].cmp(first[r]) } }
+    let reverse = Vec.filled<i64>(size, 0)
+    for k in 0..size { reverse[ids[k]] = k.to_i64() }
+    shape[axis] = size
+    let y = zeros(x.dtype, move shape)?
+    for j in 0..y.len() {
+        let src = j / inner / size * width + first[ids[j / inner % size]]
+        copy_at(mut y, j, x, src * inner + j % inner)
+    }
+    let result: Vec<Tensor> = [move y]
+    if n.targets.len() > 1 { result.push(Tensor.from_ints(.Int64, [size], [first[id].to_i64() for id in ids])?) }
+    if n.targets.len() > 2 { result.push(Tensor.from_ints(.Int64, [width], [reverse[id] for id in group])?) }
+    if n.targets.len() > 3 { result.push(Tensor.from_ints(.Int64, [size], [counts[id] for id in ids])?) }
+    result
+}

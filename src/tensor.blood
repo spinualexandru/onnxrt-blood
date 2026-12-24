@@ -1,0 +1,223 @@
+/// Dense tensors use row-major layout. Integer lanes never pass through a
+/// floating-point representation on load, copy, indexing or serialization.
+namespace onnxrt
+
+@derive(Show)
+pub struct Error {
+    pub message: str
+}
+
+@cold
+priv fn problem(move message: str) -> Error { Error { message } }
+
+@derive(Copy, Eq, Show)
+pub enum DType {
+    Undefined
+    Float
+    UInt8
+    Int8
+    UInt16
+    Int16
+    Int32
+    Int64
+    Bool
+    Float16
+    Double
+    UInt32
+    UInt64
+    BFloat16
+    Float8E4M3FN
+    Float8E4M3FNUZ
+    Float8E5M2
+    Float8E5M2FNUZ
+    Float4E2M1
+    Float8E8M0
+    UInt4
+    Int4
+    UInt2
+    Int2
+}
+
+pub fn DType.from_code(code: i64) -> DType fails { Error } {
+    match code {
+        1 => .Float, 2 => .UInt8, 3 => .Int8, 4 => .UInt16, 5 => .Int16,
+        6 => .Int32, 7 => .Int64, 9 => .Bool, 10 => .Float16, 11 => .Double,
+        12 => .UInt32, 13 => .UInt64, 16 => .BFloat16,
+        17 => .Float8E4M3FN,
+        18 => .Float8E4M3FNUZ,
+        19 => .Float8E5M2,
+        20 => .Float8E5M2FNUZ,
+        23 => .Float4E2M1,
+        24 => .Float8E8M0,
+        21 => .UInt4, 22 => .Int4, 25 => .UInt2, 26 => .Int2,
+        _ => fail problem("unsupported ONNX tensor element type $code"),
+    }
+}
+
+pub fn DType.code(t: DType) -> i64 {
+    match t {
+        .Undefined => 0, .Float => 1, .UInt8 => 2, .Int8 => 3, .UInt16 => 4,
+        .Int16 => 5, .Int32 => 6, .Int64 => 7, .Bool => 9, .Float16 => 10,
+        .Double => 11, .UInt32 => 12, .UInt64 => 13, .BFloat16 => 16,
+        .Float8E4M3FN => 17,
+        .Float8E4M3FNUZ => 18,
+        .Float8E5M2 => 19,
+        .Float8E5M2FNUZ => 20,
+        .Float4E2M1 => 23,
+        .Float8E8M0 => 24,
+        .UInt4 => 21, .Int4 => 22, .UInt2 => 25, .Int2 => 26,
+    }
+}
+
+pub fn DType.is_float(t: DType) -> bool {
+    compact(t) || t is .Float | .Double | .Float16 | .BFloat16
+}
+
+priv fn byte_width(t: DType) -> u64 {
+    if compact(t) { return 1 }
+    match t {
+        .Bool | .Int8 | .UInt8 => 1,
+        .Int16 | .UInt16 | .Float16 | .BFloat16 => 2,
+        .Int32 | .UInt32 | .Float => 4,
+        _ => 8,
+    }
+}
+
+pub struct Tensor {
+    priv dtype: DType = .Undefined
+    priv dims: Vec<u64> = []
+    priv f: Vec<f64> = []
+    priv i: Vec<i64> = []
+}
+
+pub fn Tensor.dtype(x: Tensor) -> DType { x.dtype }
+pub fn Tensor.shape(x: Tensor) -> [u64] { x.dims.view_of() }
+pub fn Tensor.len(x: Tensor) -> u64 { x.f.len() + x.i.len() }
+pub fn Tensor.floats(x: Tensor) -> [f64] { x.f.view_of() }
+/// UInt64 elements are held as their two's-complement bit patterns.
+pub fn Tensor.integers(x: Tensor) -> [i64] { x.i.view_of() }
+
+priv const MAX_ELEMENTS: u64 = 134_217_728
+priv const MAX_RANK: u64 = 64
+
+// Bound nonzero factors too, so any subset of dimensions has safe strides.
+priv fn count(dims: [u64]) -> u64 fails { Error } {
+    if dims.len() > MAX_RANK { fail problem("tensor rank exceeds $MAX_RANK") }
+    let size: u64 = 1
+    let empty = false
+    for d in dims {
+        if d == 0 { empty = true } else {
+            if d > MAX_ELEMENTS / size { fail problem("tensor exceeds $MAX_ELEMENTS elements") }
+            size *= d
+        }
+    }
+    if empty { 0 } else { size }
+}
+
+priv fn product(dims: [u64]) -> u64 {
+    let n: u64 = 1
+    for d in dims { n *= d }
+    n
+}
+
+priv fn dimensions(dims: [i64]) -> Vec<u64> fails { Error } {
+    let shape: Vec<u64> = []
+    for d in dims {
+        if d < 0 { fail problem("negative dimension $d") }
+        shape.push(d.to_u64())
+    }
+    count(shape)?
+    shape
+}
+
+priv fn narrow_float(t: DType, x: f64) -> f64 {
+    if compact(t) { return float_value(t, float_code(t, x, false, "up")) }
+    match t {
+        .Float => x.to_f32().to_f64(),
+        .Float16 => x.to_f16().to_f64(),
+        .BFloat16 => {
+            if x.is_nan() { return std.f64.NAN }
+            let bits = x.to_f32().to_bits()
+            let bias = 0x7fff + ((bits >> 16) & 1)
+            std.f32.from_bits((bits + bias) & 0xffff0000).to_f64()
+        },
+        _ => x,
+    }
+}
+
+priv fn narrow_int(t: DType, x: i64) -> i64 {
+    match t {
+        .UInt2 => x & 3,
+        .Int2 => ((x & 3) ^ 2) - 2,
+        .UInt4 => x & 15,
+        .Int4 => ((x & 15) ^ 8) - 8,
+        .UInt8 => x & 255,
+        .UInt16 => x & 65535,
+        .UInt32 => x & 0xffffffff,
+        .Int8 => ((x & 255) ^ 128) - 128,
+        .Int16 => ((x & 65535) ^ 32768) - 32768,
+        .Int32 => ((x & 0xffffffff) ^ 0x80000000) - 0x80000000,
+        .Bool => if x == 0 { 0 } else { 1 },
+        _ => x,
+    }
+}
+
+pub fn Tensor.from_floats(dtype: DType, move shape: Vec<u64>, move data: Vec<f64>) -> Tensor fails { Error } {
+    if !dtype.is_float() { fail problem("a floating point dtype is required") }
+    if count(shape)? != data.len() { fail problem("shape $shape does not match ${data.len()} values") }
+    for v in mut data { v = narrow_float(dtype, v) }
+    Tensor { dtype, dims: shape, f: data }
+}
+
+pub fn Tensor.from_ints(dtype: DType, move shape: Vec<u64>, move data: Vec<i64>) -> Tensor fails { Error } {
+    if dtype.is_float() || dtype is .Undefined { fail problem("an integer or boolean dtype is required") }
+    if count(shape)? != data.len() { fail problem("shape $shape does not match ${data.len()} values") }
+    for v in data {
+        if narrow_int(dtype, v) != v { fail problem("value $v does not fit $dtype") }
+    }
+    Tensor { dtype, dims: shape, i: data }
+}
+
+pub fn Tensor.from_f32(move shape: Vec<u64>, data: [f32]) -> Tensor fails { Error } {
+    if count(shape)? != data.len() { fail problem("shape $shape does not match ${data.len()} values") }
+    Tensor { dtype: .Float, dims: shape, f: [v.to_f64() for v in data] }
+}
+
+priv fn zeros(dtype: DType, move dims: Vec<u64>) -> Tensor fails { Error } {
+    let n = count(dims)?
+    if dtype.is_float() { return Tensor { dtype, dims, f: Vec.filled(n, 0.0) } }
+    if dtype is .Undefined { fail problem("missing tensor type") }
+    Tensor { dtype, dims, i: Vec.filled(n, 0) }
+}
+
+priv fn copy_at(mut y: Tensor, dst: u64, x: Tensor, src: u64) {
+    if x.dtype.is_float() { y.f[dst] = x.f[src] } else { y.i[dst] = x.i[src] }
+}
+
+priv fn as_float(x: Tensor, index: u64) -> f64 {
+    if x.dtype.is_float() { return x.f[index] }
+    if x.dtype is .UInt64 { return x.i[index].cast_unsigned().to_f64() }
+    x.i[index].to_f64()
+}
+
+priv fn truth(x: Tensor, index: u64) -> bool {
+    if x.dtype.is_float() { x.f[index] != 0.0 } else { x.i[index] != 0 }
+}
+
+pub fn DType.name(t: DType) -> str {
+    match t {
+        .Float => "float32", .Double => "float64", .Float16 => "float16", .BFloat16 => "bfloat16",
+        .Float8E4M3FN => "float8e4m3fn", .Float8E4M3FNUZ => "float8e4m3fnuz",
+        .Float8E5M2 => "float8e5m2", .Float8E5M2FNUZ => "float8e5m2fnuz",
+        .Float8E8M0 => "float8e8m0", .Float4E2M1 => "float4e2m1",
+        .Int64 => "int64", .Int32 => "int32", .Int16 => "int16", .Int8 => "int8",
+        .UInt64 => "uint64", .UInt32 => "uint32", .UInt16 => "uint16", .UInt8 => "uint8",
+        .Int4 => "int4", .UInt4 => "uint4", .Int2 => "int2", .UInt2 => "uint2",
+        .Bool => "bool", .Undefined => "undefined",
+    }
+}
+
+pub fn Tensor.to_f32(x: Tensor) -> Vec<f32> fails { Error } {
+    require_float(x)?
+    [v.to_f32() for v in x.f]
+}

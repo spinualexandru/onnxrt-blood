@@ -1,0 +1,96 @@
+namespace onnxrt
+
+priv fn axis_index(raw: i64, rank: u64) -> u64 fails { Error } {
+    let v = if raw < 0 { raw + rank.to_i64() } else { raw }
+    if v < 0 || v.to_u64() >= rank { fail problem("axis $raw out of range for rank $rank") }
+    v.to_u64()
+}
+
+priv fn axes_mask(raw: [i64], rank: u64) -> Vec<bool> fails { Error } {
+    let mask = Vec.filled(rank, false)
+    for x in raw {
+        let j = axis_index(x, rank)?
+        if mask[j] { fail problem("duplicate axis $x") }
+        mask[j] = true
+    }
+    mask
+}
+
+priv fn strides(shape: [u64]) -> Vec<u64> {
+    let result = Vec.filled<u64>(shape.len(), 1)
+    let j = shape.len()
+    let stride: u64 = 1
+    while j > 0 {
+        j -= 1
+        result[j] = stride
+        stride *= shape[j]
+    }
+    result
+}
+
+priv fn broadcast(a: [u64], b: [u64]) -> Vec<u64> fails { Error } {
+    let rank = std.num.max(a.len(), b.len())
+    let out = Vec.filled<u64>(rank, 1)
+    for j in 0..rank {
+        let x = if j < a.len() { a[a.len() - 1 - j] } else { 1 }
+        let y = if j < b.len() { b[b.len() - 1 - j] } else { 1 }
+        if x != 1 && y != 1 && x != y { fail problem("incompatible broadcast dimensions $x and $y") }
+        out[rank - 1 - j] = if x == 1 { y } else { x }
+    }
+    count(out)?
+    out
+}
+
+// Zero strides for broadcast dimensions. Right alignment handles scalars.
+priv fn aligned(shape: [u64], target: [u64]) -> Vec<u64> fails { Error } {
+    if shape.len() > target.len() { fail problem("broadcast rank mismatch") }
+    let out = Vec.filled<u64>(target.len(), 0)
+    let src = strides(shape)
+    for j in 0..shape.len() {
+        let k = target.len() - shape.len() + j
+        if shape[j] != 1 {
+            if shape[j] != target[k] { fail problem("cannot broadcast to requested shape") }
+            out[k] = src[j]
+        }
+    }
+    out
+}
+
+priv fn offset(linear: u64, shape: [u64], steps: [u64]) -> u64 {
+    let j = shape.len()
+    let index = linear
+    let pos: u64 = 0
+    while j > 0 {
+        j -= 1
+        pos += index % shape[j] * steps[j]
+        index /= shape[j]
+    }
+    pos
+}
+
+priv fn require_float(x: Tensor) fails { Error } {
+    if !x.dtype.is_float() { fail problem("expected floating point data, got ${x.dtype}") }
+}
+
+priv fn require_indices(x: Tensor) fails { Error } {
+    if !(x.dtype is .Int32 | .Int64) { fail problem("expected int32 or int64 indices") }
+}
+
+priv fn same_type(x: Tensor, y: Tensor) fails { Error } {
+    if x.dtype != y.dtype { fail problem("element type mismatch (${x.dtype} vs ${y.dtype})") }
+}
+
+priv fn scalar_int(x: Tensor) -> i64 fails { Error } {
+    require_indices(x)?
+    if x.len() != 1 { fail problem("expected one integer") }
+    x.i[0]
+}
+
+priv fn present(n: Node, j: u64) -> bool { j < n.sources.len() && n.sources[j] != 0 }
+
+priv fn axes_input(n: Node, a: Vec<view Tensor>, j: u64, key: str) -> Vec<i64> fails { Error } {
+    if !present(n, j) { return ints_attr(n, key) }
+    require_indices(a[j])?
+    if a[j].dims.len() != 1 && !(key == "axes" && a[j].dims.is_empty()) { fail problem("$key must be a vector") }
+    a[j].i.clone()
+}

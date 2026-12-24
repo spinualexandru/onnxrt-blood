@@ -1,0 +1,291 @@
+namespace onnxrt
+
+@derive(Copy)
+priv enum Kernel {
+    Roi
+    Fourier
+    Window
+    Mel
+    UpdateCache
+    Unique
+    Col2Im
+    MeanVariance
+    Unpool
+    Reverse
+    Determinant
+    Einsum
+    FusedLinear
+    FusedGelu
+    SkipNorm
+    FusedQuantized
+    Contrib
+    ScanBody
+    LoopBody
+    IfBranch
+    Recurrent
+    Nms
+    Affine
+    Grid
+    Space
+    Resize
+    Quantized
+    Dynamic
+    Quantize
+    Rotary
+    Attention
+    Pad
+    OneHot
+    Diagonal
+    CumSum
+    Range
+    Compress
+    Top
+    NonZero
+    IndexND
+    Elements
+    Gather
+    Loss
+    Lrn
+    Lp
+    Channel
+    Layer
+    Dropout
+    Pool
+    Conv
+    Slice
+    Split
+    Concat
+    Fill
+    Expand
+    Transpose
+    Reshape
+    Shape
+    Where
+    Variadic
+    Binary
+    Clip
+    Cast
+    Unary
+    Identity
+    Matrix
+    Softmax
+    Arg
+    Reduce
+}
+
+// Each entry defines a kernel, a required input prefix, the maximum arity
+// and the maximum output count. Optional holes use ONNX's empty string.
+priv fn signature(op: str) -> (Kernel, u64, u64, u64) fails { Error } {
+    match op {
+        "RoiAlign" => (.Roi, 3, 3, 1),
+        "DeformConv" => (.Conv, 3, 5, 1),
+        "DFT" => (.Fourier, 1, 3, 1),
+        "STFT" => (.Fourier, 2, 4, 1),
+        "HammingWindow" | "HannWindow" | "BlackmanWindow" => (.Window, 1, 1, 1),
+        "MelWeightMatrix" => (.Mel, 5, 5, 1),
+        "TensorScatter" => (.UpdateCache, 2, 3, 1),
+        "Unique" => (.Unique, 1, 1, 4),
+        "Col2Im" => (.Col2Im, 3, 3, 1),
+        "MeanVarianceNormalization" => (.MeanVariance, 1, 1, 1),
+        "MaxUnpool" => (.Unpool, 2, 3, 1),
+        "ReverseSequence" => (.Reverse, 2, 2, 1),
+        "Det" => (.Determinant, 1, 1, 1),
+        "Einsum" => (.Einsum, 1, std.u64.MAX, 1),
+        "com.microsoft.FusedConv" => (.FusedLinear, 2, 4, 1),
+        "com.microsoft.FusedGemm" => (.FusedLinear, 2, 3, 1),
+        "com.microsoft.FusedMatMul" => (.Matrix, 2, 2, 1),
+        "com.microsoft.Gelu" | "com.microsoft.QuickGelu" => (.FusedGelu, 1, 1, 1),
+        "com.microsoft.BiasGelu" => (.FusedGelu, 2, 2, 1),
+        "com.microsoft.FastGelu" => (.FusedGelu, 1, 2, 1),
+        "com.microsoft.SkipLayerNormalization" => (.SkipNorm, 3, 5, 4),
+        "com.microsoft.SkipSimplifiedLayerNormalization" => (.SkipNorm, 3, 4, 4),
+        "com.microsoft.DynamicQuantizeMatMul" => (.FusedQuantized, 3, 5, 1),
+        "com.microsoft.MatMulIntegerToFloat" => (.FusedQuantized, 4, 7, 1),
+        "com.microsoft.QLinearAdd" | "com.microsoft.QLinearMul" => (.Contrib, 2, 8, 1),
+        "com.microsoft.QLinearGlobalAveragePool" => (.Contrib, 5, 5, 1),
+        "com.microsoft.QLinearAveragePool" | "com.microsoft.QLinearSigmoid" | "com.microsoft.QLinearSoftmax" => (.Contrib, 2, 5, 1),
+        "Scan" => (.ScanBody, 1, std.u64.MAX, std.u64.MAX),
+        "Loop" => (.LoopBody, 0, std.u64.MAX, std.u64.MAX),
+        "If" => (.IfBranch, 1, 1, std.u64.MAX),
+        "RNN" | "GRU" => (.Recurrent, 3, 6, 2),
+        "LSTM" => (.Recurrent, 3, 8, 3),
+        "NonMaxSuppression" => (.Nms, 2, 5, 1),
+        "AffineGrid" => (.Affine, 2, 2, 1),
+        "GridSample" => (.Grid, 2, 2, 1),
+        "SpaceToDepth" | "DepthToSpace" => (.Space, 1, 1, 1),
+        "Resize" => (.Resize, 1, 4, 1),
+        "Upsample" => (.Resize, 1, 2, 1),
+        "QLinearMatMul" => (.Quantized, 8, 8, 1),
+        "QLinearConv" => (.Quantized, 8, 9, 1),
+        "MatMulInteger" | "ConvInteger" => (.Quantized, 2, 4, 1),
+        "DynamicQuantizeLinear" => (.Dynamic, 1, 1, 3),
+        "QuantizeLinear" | "DequantizeLinear" => (.Quantize, 2, 3, 1),
+        "RotaryEmbedding" => (.Rotary, 3, 4, 1),
+        "Attention" => (.Attention, 3, 7, 4),
+        "Pad" => (.Pad, 1, 4, 1),
+        "CenterCropPad" => (.Pad, 2, 2, 1),
+        "OneHot" => (.OneHot, 3, 3, 1),
+        "EyeLike" => (.Diagonal, 1, 1, 1),
+        "Trilu" => (.Diagonal, 1, 2, 1),
+        "CumSum" => (.CumSum, 2, 2, 1),
+        "Range" => (.Range, 3, 3, 1),
+        "Compress" => (.Compress, 2, 2, 1),
+        "TopK" => (.Top, 1, 2, 2),
+        "NonZero" => (.NonZero, 1, 1, 1),
+        "GatherND" => (.IndexND, 2, 2, 1),
+        "ScatterND" => (.IndexND, 3, 3, 1),
+        "GatherElements" => (.Elements, 2, 2, 1),
+        "Scatter" | "ScatterElements" => (.Elements, 3, 3, 1),
+        "Gather" => (.Gather, 2, 2, 1),
+        "NegativeLogLikelihoodLoss" => (.Loss, 2, 3, 1),
+        "SoftmaxCrossEntropyLoss" => (.Loss, 2, 3, 2),
+        "LRN" => (.Lrn, 1, 1, 1),
+        "LpNormalization" => (.Lp, 1, 1, 1),
+        "BatchNormalization" => (.Channel, 5, 5, 1),
+        "InstanceNormalization" | "GroupNormalization" => (.Channel, 3, 3, 1),
+        "LayerNormalization" => (.Layer, 2, 3, 3),
+        "RMSNormalization" => (.Layer, 2, 2, 1),
+        "Dropout" => (.Dropout, 1, 3, 2),
+        "MaxPool" => (.Pool, 1, 1, 2),
+        "AveragePool" | "LpPool" | "GlobalAveragePool" | "GlobalMaxPool" | "GlobalLpPool" => (.Pool, 1, 1, 1),
+        "Conv" | "ConvTranspose" => (.Conv, 2, 3, 1),
+        "Slice" => (.Slice, 1, 5, 1),
+        "Split" => (.Split, 1, 2, std.u64.MAX),
+        "Concat" => (.Concat, 1, std.u64.MAX, 1),
+        "ConstantOfShape" => (.Fill, 1, 1, 1),
+        "Expand" | "Tile" => (.Expand, 2, 2, 1),
+        "Transpose" => (.Transpose, 1, 1, 1),
+        "Reshape" => (.Reshape, 2, 2, 1),
+        "Flatten" => (.Reshape, 1, 1, 1),
+        "Squeeze" | "Unsqueeze" => (.Reshape, 1, 2, 1),
+        "Shape" | "Size" => (.Shape, 1, 1, 1),
+        "Where" => (.Where, 3, 3, 1),
+        "Sum" | "Mean" | "Max" | "Min" => (.Variadic, 1, std.u64.MAX, 1),
+        "Add" | "Mul" | "Div" | "Sub" | "Pow" |
+        "PRelu" | "Mod" | "Equal" | "Less" | "Greater" |
+        "LessOrEqual" | "GreaterOrEqual" | "BitwiseAnd" | "BitwiseOr" | "BitwiseXor" |
+        "BitShift" | "And" | "Or" | "Xor" => (.Binary, 2, 2, 1),
+        "Clip" => (.Clip, 1, 3, 1),
+        "Cast" => (.Cast, 1, 1, 1),
+        "CastLike" => (.Cast, 2, 2, 1),
+        "Relu" | "Sigmoid" | "Tanh" | "Sqrt" | "Neg" |
+        "Exp" | "Log" | "Abs" | "Erf" | "Reciprocal" |
+        "Sin" | "Cos" | "Tan" | "Asin" | "Acos" |
+        "Atan" | "Sinh" | "Cosh" | "Asinh" | "Acosh" |
+        "Atanh" | "Round" | "Ceil" | "Floor" | "Sign" |
+        "Softplus" | "Softsign" | "HardSigmoid" | "HardSwish" | "Swish" |
+        "Mish" | "Gelu" | "Elu" | "Selu" | "Celu" |
+        "LeakyRelu" | "ThresholdedRelu" | "Shrink" | "Not" | "BitwiseNot" |
+        "IsNaN" | "IsInf" => (.Unary, 1, 1, 1),
+        "Identity" => (.Identity, 1, 1, 1),
+        "MatMul" => (.Matrix, 2, 2, 1),
+        "Gemm" => (.Matrix, 2, 3, 1),
+        "Softmax" | "LogSoftmax" | "Hardmax" => (.Softmax, 1, 1, 1),
+        "ArgMin" | "ArgMax" => (.Arg, 1, 1, 1),
+        "ReduceMin" | "ReduceMax" | "ReduceMean" | "ReduceSum" | "ReduceProd" |
+        "ReduceLogSum" | "ReduceLogSumExp" | "ReduceL1" | "ReduceL2" |
+        "ReduceSumSquare" => (.Reduce, 1, 2, 1),
+        _ => fail problem("unsupported operator '$op'"),
+    }
+}
+
+priv fn validate_node(n: Node) -> Kernel fails { Error } {
+    let (kind, required, limit, outputs) = signature(n.op)?
+    if n.sources.len() < required || n.sources.len() > limit {
+        fail problem("${n.op} expects $required..$limit inputs")
+    }
+    let mandatory = if kind is .Concat | .Variadic | .ScanBody | .Einsum { n.sources.len() } else { required }
+    for j in 0..mandatory {
+        if n.sources[j] == 0 { fail problem("${n.op} missing required input $j") }
+    }
+    if n.targets.is_empty() || n.targets.len() > outputs || (n.targets[0] == 0 && !(kind is .Recurrent)) {
+        fail problem("invalid ${n.op} output list")
+    }
+    if kind is .Recurrent {
+        let any = false
+        for id in n.targets { if id != 0 { any = true } }
+        if !any { fail problem("recurrent node has no named outputs") }
+    }
+    if kind is .Top && n.targets.len() != 2 { fail problem("TopK requires two outputs") }
+    if n.op == "Unsqueeze" && !present(n, 1) && attr(n, "axes").is_none() {
+        fail problem("Unsqueeze requires axes")
+    }
+    if n.op == "Slice" && !present(n, 1) && attr(n, "starts").is_none() {
+        fail problem("Slice requires starts and ends")
+    }
+    kind
+}
+
+priv fn dispatch(n: Node, a: Vec<view Tensor>) -> Vec<Tensor> fails { Error } {
+    match n.kernel {
+        .Roi => [roi_align(n, a)?],
+        .Fourier => [fourier(n, a)?],
+        .Window => [cosine_window(n, a[0])?],
+        .Mel => [mel_weights(n, a)?],
+        .UpdateCache => [tensor_scatter(n, a)?],
+        .Unique => unique_values(n, a[0])?,
+        .Col2Im => [col2im(n, a)?],
+        .MeanVariance => [mean_variance(n, a[0])?],
+        .Unpool => [unpool(n, a)?],
+        .Reverse => [reverse_sequence(n, a[0], a[1])?],
+        .Determinant => [determinant(a[0])?],
+        .Einsum => [einsum(n, a)?],
+        .FusedLinear => [fused_linear(n, a)?],
+        .FusedGelu => [fused_gelu(n, a)?],
+        .FusedQuantized => [fused_quantized(n, a)?],
+        .SkipNorm => skip_norm(n, a)?,
+        .Contrib => [contrib(n, a)?],
+        .ScanBody => scan_body(n, a)?,
+        .LoopBody => loop_body(n, a)?,
+        .IfBranch => branch(n, a)?,
+        .Recurrent => recurrent(n, a)?,
+        .Nms => [nms(n, a)?],
+        .Affine => [affine_grid(n, a[0], a[1])?],
+        .Grid => [grid_sample(n, a[0], a[1])?],
+        .Space => [depth_space(n, a[0])?],
+        .Resize => [resize(n, a)?],
+        .Quantized => [quantized_product(n, a)?],
+        .Dynamic => dynamic_quantize(a[0])?,
+        .Quantize => [quantize(n, a)?],
+        .Rotary => [rotary(n, a)?],
+        .Attention => attention(n, a)?,
+        .Pad => [pad(n, a)?],
+        .OneHot => [one_hot(n, a)?],
+        .Diagonal => [diagonal(n, a)?],
+        .CumSum => [cum_sum(n, a[0], a[1])?],
+        .Range => [range_tensor(a)?],
+        .Compress => [compress(n, a[0], a[1])?],
+        .Top => top_k(n, a)?,
+        .NonZero => [nonzero(a[0])?],
+        .IndexND => [index_nd(n, a)?],
+        .Elements => [elements(n, a)?],
+        .Gather => [gather(n, a[0], a[1])?],
+        .Loss => loss(n, a)?,
+        .Lrn => [lrn(n, a[0])?],
+        .Lp => [lp_norm(n, a[0])?],
+        .Channel => [channel_norm(n, a)?],
+        .Layer => layer_norm(n, a)?,
+        .Dropout => dropout(n, a)?,
+        .Pool => pool(n, a[0])?,
+        .Conv => [convolution(n, a)?],
+        .Slice => [slice_tensor(n, a)?],
+        .Split => split_tensor(n, a)?,
+        .Concat => [concat(n, a)?],
+        .Fill => [fill_shape(n, a[0])?],
+        .Expand => [expand(n, a)?],
+        .Transpose => [transpose(n, a[0])?],
+        .Reshape => [reshape(n, a)?],
+        .Shape => [shape_of(n, a[0])?],
+        .Where => [where_tensor(a)?],
+        .Variadic => [variadic(n, a)?],
+        .Binary => [binary(n, a[0], a[1])?],
+        .Clip => [clip(n, a)?],
+        .Cast => [cast_op(n, a)?],
+        .Unary => [unary(n, a[0])?],
+        .Identity => [a[0].to_owned()],
+        .Matrix => [matrix(n, a)?],
+        .Softmax => [softmax(n, a[0])?],
+        .Arg => [arg_extreme(n, a[0])?],
+        .Reduce => [reduce(n, a)?],
+    }
+}

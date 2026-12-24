@@ -1,0 +1,169 @@
+namespace onnxrt
+
+priv fn cubic_weight(distance: f64, a: f64) -> f64 {
+    let x = distance.abs()
+    if x <= 1.0 { return ((a + 2.0) * x - (a + 3.0)) * x * x + 1.0 }
+    if x >= 2.0 { return 0.0 }
+    ((a * x - 5.0 * a) * x + 8.0 * a) * x - 4.0 * a
+}
+
+@derive(Copy)
+priv struct ResizeAxis {
+    axis: u64
+    size: u64
+    scale: f64
+    start: f64 = 0.0
+    end: f64 = 1.0
+}
+
+priv fn source_position(mode: str, d: ResizeAxis, input: f64, j: f64) -> f64 fails { Error } {
+    let real_size = d.scale * input
+    let half = (j + 0.5) / d.scale - 0.5
+    match mode {
+        "half_pixel" => half,
+        "asymmetric" => j / d.scale,
+        "half_pixel_symmetric" => half + input * 0.5 * (1.0 - d.size.to_f64() / real_size),
+        "pytorch_half_pixel" => if real_size > 1.0 { half } else { 0.0 },
+        "tf_half_pixel_for_nn" => (j + 0.5) / d.scale,
+        // The CPU provider aligns endpoints of the realized integer grid.
+        "align_corners" => if d.size <= 1 { 0.0 } else { j * (input - 1.0) / (d.size - 1).to_f64() },
+        "tf_crop_and_resize" => {
+            let frac = if real_size == 1.0 { 0.5 } else { j / (real_size - 1.0) }
+            (d.start + (d.end - d.start) * frac) * (input - 1.0)
+        },
+        _ => fail problem("unsupported coordinate mode '$mode'"),
+    }
+}
+
+priv fn nearest_index(mode: str, x: f64) -> f64 fails { Error } {
+    match mode {
+        "floor" => x.floor(), "ceil" => x.ceil(),
+        "round_prefer_floor" => (x - 0.5).ceil(),
+        "round_prefer_ceil" => (x + 0.5).floor(),
+        _ => fail problem("unsupported nearest mode '$mode'"),
+    }
+}
+
+// Resampling is separable. Compute the weights once per output coordinate,
+// then apply the same filter to every line parallel to the selected axis.
+priv fn resize_axis(n: Node, x: Tensor, d: ResizeAxis) -> Tensor fails { Error } {
+    let mode = text_attr(n, "mode", "nearest")
+    let legacy = n.op == "Upsample" || n.version <= 10
+    let mapping = text_attr(n, "coordinate_transformation_mode", if legacy { "asymmetric" } else { "half_pixel" })
+    let nearest = text_attr(n, "nearest_mode", if legacy { "floor" } else { "round_prefer_floor" })
+    let coeff = float_attr(n, "cubic_coeff_a", -0.75)
+    let exclude = int_attr(n, "exclude_outside", 0) != 0
+    let antialias = int_attr(n, "antialias", 0) != 0
+    let fill = float_attr(n, "extrapolation_value", 0.0)
+    if mode != "nearest" && mode != "linear" && mode != "cubic" { fail problem("unknown resize mode '$mode'") }
+    if mode != "nearest" || mapping == "tf_crop_and_resize" { require_float(x)? }
+    let width = x.dims[d.axis]
+    let outer = product(x.dims.view_of()[0..d.axis])
+    let inner = product(x.dims.view_of()[d.axis + 1..x.dims.len()])
+    let shape = x.dims.clone()
+    shape[d.axis] = d.size
+    let y = zeros(x.dtype, move shape)?
+    if y.len() == 0 { return y }
+    let filter = if antialias { std.f64.min(1.0, d.scale) } else { 1.0 }
+    let radius = (if mode == "cubic" { 2.0 } else { 1.0 }) / filter
+    let weights: Vec<f64> = []
+    let positions: Vec<u64> = []
+    for j in 0..d.size {
+        let v = source_position(mapping, d, width.to_f64(), j.to_f64())?
+        if !v.is_finite() { fail problem("invalid resize coordinate") }
+        let outside = mapping == "tf_crop_and_resize" && (v < 0.0 || v > width.to_f64() - 1.0)
+        weights.clear()
+        positions.clear()
+        let total: f64 = 0.0
+        if !outside {
+            if mode == "nearest" {
+                let pos = nearest_index(nearest, v)?.clamp(0.0, width.to_f64() - 1.0).to_u64()
+                positions.push(pos)
+            } else {
+                let first = (v - radius).floor().to_i64()
+                let end = (v + radius).ceil().to_i64()
+                for k in first..end {
+                    if exclude && (k < 0 || k >= width.to_i64()) { continue }
+                    let dist = (v - k.to_f64()).abs() * filter
+                    let weight = if mode == "linear" { std.f64.max(0.0, 1.0 - dist) } else { cubic_weight(dist, coeff) }
+                    if weight == 0.0 { continue }
+                    let pos = std.num.max(0, std.num.min(k, width.to_i64() - 1)).to_u64()
+                    positions.push(pos)
+                    weights.push(weight)
+                    total += weight
+                }
+                if total == 0.0 { fail problem("empty interpolation filter") }
+            }
+        }
+        for b in 0..outer {
+            for c in 0..inner {
+                let src = b * width * inner + c
+                let dst = (b * d.size + j) * inner + c
+                if outside { y.f[dst] = fill }
+                else if mode == "nearest" { copy_at(mut y, dst, x, src + positions[0] * inner) }
+                else {
+                    let sum: f64 = 0.0
+                    for k in 0..weights.len() { sum += x.f[src + positions[k] * inner] * weights[k] }
+                    y.f[dst] = sum / total
+                }
+            }
+        }
+    }
+    y
+}
+
+priv fn resize(n: Node, a: Vec<view Tensor>) -> Tensor fails { Error } {
+    let x = a[0]
+    let axes = ints_attr(n, "axes")
+    if axes.is_empty() { for k in 0..x.dims.len() { axes.push(k.to_i64()) } }
+    axes_mask(axes, x.dims.len())?
+    let legacy = n.op == "Upsample" || n.version <= 10
+    let scales = if legacy { a[1] } else { a[2] }
+    let attr_scales: Vec<f32> = []
+    if attr(n, "scales") is .Some(v) { attr_scales = v.floats.clone() }
+    let sizes = a[3]
+    let use_roi = !legacy && a[1].len() != 0
+    if use_roi {
+        require_float(a[1])?
+        if a[1].len() != axes.len() * 2 { fail problem("invalid region of interest") }
+    }
+    if sizes.len() > 0 {
+        require_indices(sizes)?
+        if sizes.len() != axes.len() || scales.len() > 0 { fail problem("invalid resize sizes") }
+    } else if attr_scales.is_empty() {
+        require_float(scales)?
+        if scales.len() != axes.len() { fail problem("missing scales or sizes") }
+    } else if attr_scales.len() != axes.len() { fail problem("incorrect scales count") }
+    let policy = text_attr(n, "keep_aspect_ratio_policy", "stretch")
+    let uniform = if policy == "not_larger" { std.f64.INFINITY } else { 0.0 }
+    let plan: Vec<ResizeAxis> = []
+    for j in 0..axes.len() {
+        let axis = axis_index(axes[j], x.dims.len())?
+        let input = x.dims[axis].to_f64()
+        if input == 0.0 { fail problem("empty resize input axis") }
+        let requested = sizes.len() > 0
+        let scale = if requested { sizes.i[j].to_f64() / input }
+            else if !attr_scales.is_empty() { attr_scales[j].to_f64() } else { scales.f[j] }
+        if !scale.is_finite() || scale <= 0.0 || scale * input > MAX_ELEMENTS.to_f64() {
+            fail problem("invalid resize scale")
+        }
+        let size = if requested { sizes.i[j].to_u64() } else { (scale * input).floor().to_u64() }
+        uniform = if policy == "not_larger" { std.f64.min(scale, uniform) } else { std.f64.max(scale, uniform) }
+        let d = ResizeAxis { axis, size, scale }
+        if use_roi {
+            d.start = a[1].f[j]
+            d.end = a[1].f[j + axes.len()]
+        }
+        plan.push(d)
+    }
+    let y = x.to_owned()
+    for d in move plan {
+        if policy != "stretch" {
+            if policy != "not_larger" && policy != "not_smaller" { fail problem("invalid aspect ratio policy") }
+            d.scale = uniform
+            d.size = (x.dims[d.axis].to_f64() * uniform + 0.5).floor().to_u64()
+        }
+        if d.scale != 1.0 || d.start != 0.0 || d.end != 1.0 { y = resize_axis(n, y, d)? }
+    }
+    y
+}

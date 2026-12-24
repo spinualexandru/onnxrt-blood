@@ -1,0 +1,200 @@
+namespace onnxrt
+
+priv fn index_at(raw: i64, size: u64) -> u64 fails { Error } {
+    let v = if raw < 0 { raw + size.to_i64() } else { raw }
+    if v < 0 || v.to_u64() >= size { fail problem("index $raw out of bounds for dimension $size") }
+    v.to_u64()
+}
+
+priv fn gather(n: Node, x: Tensor, indices: Tensor) -> Tensor fails { Error } {
+    require_indices(indices)?
+    let axis = axis_index(int_attr(n, "axis", 0), x.dims.len())?
+    let shape = x.dims.slice(0, axis)
+    for d in indices.dims { shape.push(d) }
+    for k in axis + 1..x.dims.len() { shape.push(x.dims[k]) }
+    let y = zeros(x.dtype, move shape)?
+    let inner = product(x.dims.view_of()[axis + 1..x.dims.len()])
+    let width = x.dims[axis]
+    if y.len() == 0 { return y }
+    for j in 0..y.len() {
+        let row = j / inner / indices.len()
+        let k = index_at(indices.i[j / inner % indices.len()], width)?
+        copy_at(mut y, j, x, (row * width + k) * inner + j % inner)
+    }
+    y
+}
+
+priv fn scatter_at(mut y: Tensor, dst: u64, x: Tensor, src: u64, op: str) fails { Error } {
+    if op == "none" { copy_at(mut y, dst, x, src); return }
+    if x.dtype.is_float() {
+        let a = y.f[dst]
+        let b = x.f[src]
+        y.f[dst] = match op {
+            "add" => a + b, "mul" => a * b,
+            "max" => std.f64.maximum(a, b), "min" => std.f64.minimum(a, b),
+            _ => fail problem("invalid scatter reduction"),
+        }
+    } else {
+        let a = y.i[dst]
+        let b = x.i[src]
+        let v = match op {
+            "add" => a.wrapping_add(b), "mul" => a.wrapping_mul(b),
+            "max" => std.num.max(a, b), "min" => std.num.min(a, b),
+            _ => fail problem("invalid scatter reduction"),
+        }
+        y.i[dst] = narrow_int(y.dtype, v)
+    }
+}
+
+priv fn elements(n: Node, a: Vec<view Tensor>) -> Tensor fails { Error } {
+    let x = a[0]
+    let ids = a[1]
+    require_indices(ids)?
+    let scatter = n.op.starts_with("Scatter")
+    let op = text_attr(n, "reduction", "none")
+    let rank = x.dims.len()
+    let axis = axis_index(int_attr(n, "axis", 0), rank)?
+    if ids.dims.len() != rank { fail problem("index tensor rank mismatch") }
+    for k in 0..rank {
+        if k != axis && ids.dims[k] > x.dims[k] { fail problem("index shape exceeds data") }
+    }
+    let steps = strides(x.dims)
+    let stride = steps[axis]
+    steps[axis] = 0
+    let y = if scatter { x.to_owned() } else { zeros(x.dtype, ids.dims.clone())? }
+    if scatter {
+        same_type(x, a[2])?
+        if a[2].dims != ids.dims { fail problem("update shape differs from indices") }
+    }
+    for j in 0..ids.len() {
+        let pos = offset(j, ids.dims, steps) + index_at(ids.i[j], x.dims[axis])? * stride
+        if scatter { scatter_at(mut y, pos, a[2], j, op)? } else { copy_at(mut y, j, x, pos) }
+    }
+    y
+}
+
+// The last index dimension names a tuple of coordinates. Each tuple
+// addresses a contiguous suffix, shared by GatherND and ScatterND.
+priv fn index_nd(n: Node, a: Vec<view Tensor>) -> Tensor fails { Error } {
+    let x = a[0]
+    let ids = a[1]
+    require_indices(ids)?
+    let scatter = n.op == "ScatterND"
+    let op = text_attr(n, "reduction", "none")
+    let b = int_attr(n, "batch_dims", 0)
+    if b < 0 || b.to_u64() >= ids.dims.len() || b.to_u64() >= x.dims.len() { fail problem("invalid batch_dims") }
+    let batch = b.to_u64()
+    let last = ids.dims.len() - 1
+    let tuple = ids.dims[last]
+    if tuple == 0 || tuple + batch > x.dims.len() { fail problem("invalid index tuple length") }
+    for j in 0..batch {
+        if x.dims[j] != ids.dims[j] { fail problem("different batch shapes") }
+    }
+    let shape = ids.dims.slice(0, last)
+    for j in batch + tuple..x.dims.len() { shape.push(x.dims[j]) }
+    let steps = strides(x.dims)
+    let inner = product(x.dims.view_of()[batch + tuple..x.dims.len()])
+    let per_batch = product(ids.dims.view_of()[batch..last])
+    let volume = product(x.dims.view_of()[batch..x.dims.len()])
+    if scatter {
+        same_type(x, a[2])?
+        if shape != a[2].dims { fail problem("invalid update shape") }
+    }
+    let y = if scatter { x.to_owned() } else { zeros(x.dtype, move shape)? }
+    for j in 0..ids.len() / tuple {
+        let src = j / per_batch * volume
+        for k in 0..tuple {
+            src += index_at(ids.i[j * tuple + k], x.dims[batch + k])? * steps[batch + k]
+        }
+        for k in 0..inner {
+            if scatter { scatter_at(mut y, src + k, a[2], j * inner + k, op)? }
+            else { copy_at(mut y, j * inner + k, x, src + k) }
+        }
+    }
+    y
+}
+
+priv fn nonzero(x: Tensor) -> Tensor fails { Error } {
+    let size: u64 = 0
+    for j in 0..x.len() { if truth(x, j) { size += 1 } }
+    let y = zeros(.Int64, [x.dims.len(), size])?
+    let steps = strides(x.dims)
+    let dest: u64 = 0
+    for j in 0..x.len() {
+        if !truth(x, j) { continue }
+        for k in 0..steps.len() { y.i[k * size + dest] = (j / steps[k] % x.dims[k]).to_i64() }
+        dest += 1
+    }
+    y
+}
+
+priv fn top_k(n: Node, a: Vec<view Tensor>) -> Vec<Tensor> fails { Error } {
+    let x = a[0]
+    let axis = axis_index(int_attr(n, "axis", -1), x.dims.len())?
+    let width = x.dims[axis]
+    let k = if present(n, 1) { scalar_int(a[1])? } else { int_attr(n, "k", 0) }
+    if k <= 0 || k.to_u64() > width { fail problem("invalid TopK count $k") }
+    let largest = int_attr(n, "largest", 1) != 0
+    let inner = product(x.dims.view_of()[axis + 1..x.dims.len()])
+    let shape = x.dims.clone()
+    shape[axis] = k.to_u64()
+    let values = zeros(x.dtype, shape.clone())?
+    let indices = zeros(.Int64, move shape)?
+    for j in 0..x.len() / width {
+        let base = j / inner * inner * width + j % inner
+        let order: Vec<u64> = [i for i in 0..width]
+        order.sort_by { left, right =>
+            let l = base + left * inner
+            let r = base + right * inner
+            if greater_at(x, l, r) { if largest { .Less } else { .Greater } }
+            else if greater_at(x, r, l) { if largest { .Greater } else { .Less } }
+            else { left.cmp(right) }
+        }
+        for i in 0..k.to_u64() {
+            let at = (j / inner * k.to_u64() + i) * inner + j % inner
+            copy_at(mut values, at, x, base + order[i] * inner)
+            indices.i[at] = order[i].to_i64()
+        }
+    }
+    [move values, move indices]
+}
+
+priv fn compress(n: Node, x: Tensor, mask: Tensor) -> Tensor fails { Error } {
+    if !(mask.dtype is .Bool) || mask.dims.len() != 1 { fail problem("expected a boolean vector") }
+    let shape: Vec<u64> = if attr(n, "axis").is_none() { [x.len()] } else { x.dims.clone() }
+    let axis = axis_index(int_attr(n, "axis", 0), shape.len())?
+    let width = shape[axis]
+    let selected: Vec<u64> = []
+    for j in 0..std.num.min(mask.len(), width) { if truth(mask, j) { selected.push(j) } }
+    let inner = product(shape.view_of()[axis + 1..shape.len()])
+    shape[axis] = selected.len()
+    let y = zeros(x.dtype, move shape)?
+    for j in 0..y.len() {
+        let row = j / inner / selected.len()
+        let src = row * width + selected[j / inner % selected.len()]
+        copy_at(mut y, j, x, src * inner + j % inner)
+    }
+    y
+}
+
+priv fn reverse_sequence(n: Node, x: Tensor, lengths: Tensor) -> Tensor fails { Error } {
+    let batch = axis_index(int_attr(n, "batch_axis", 1), x.dims.len())?
+    let time = axis_index(int_attr(n, "time_axis", 0), x.dims.len())?
+    require_indices(lengths)?
+    if batch == time || lengths.dims.len() != 1 || lengths.len() != x.dims[batch] {
+        fail problem("invalid ReverseSequence dimensions")
+    }
+    for size in lengths.i {
+        if size < 0 || size.to_u64() > x.dims[time] { fail problem("invalid sequence length") }
+    }
+    let y = zeros(x.dtype, x.dims.clone())?
+    let steps = strides(x.dims)
+    for j in 0..y.len() {
+        let b = j / steps[batch] % x.dims[batch]
+        let t = j / steps[time] % x.dims[time]
+        let size = lengths.i[b].to_u64()
+        let k = if t < size { j - t * steps[time] + (size - 1 - t) * steps[time] } else { j }
+        copy_at(mut y, j, x, k)
+    }
+    y
+}

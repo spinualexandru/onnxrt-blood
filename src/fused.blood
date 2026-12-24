@@ -1,0 +1,103 @@
+/// CPU fusions used by ONNX Runtime's extended graph optimizer. Reuse
+/// ordinary tensor kernels so fused and unfused operators share shape checks.
+namespace onnxrt
+
+priv fn fused_linear(n: Node, a: Vec<view Tensor>) -> Tensor fails { Error } {
+    let conv = n.op == "com.microsoft.FusedConv"
+    let y = if conv { convolution(n, a)? } else { matrix(n, a)? }
+    if conv && present(n, 3) {
+        same_type(y, a[3])?
+        if y.dims != a[3].dims { fail problem("residual must match the convolution output") }
+        for j in 0..y.len() { y.f[j] += a[3].f[j] }
+    }
+    let op = text_attr(n, "activation", "")
+    if op.is_empty() || op == "Identity" { return y }
+    let params: Vec<f32> = if attr(n, "activation_params") is .Some(p) { p.floats.clone() } else { [] }
+    let alpha = if !params.is_empty() { params[0].to_f64() } else { float_attr(n, "activation_alpha", 0.01) }
+    if op == "Clip" {
+        if params.len() != 2 || params[0] > params[1] { fail problem("expected two ordered Clip bounds") }
+        for v in mut y.f { v = v.clamp(params[0].to_f64(), params[1].to_f64()) }
+        return y
+    }
+    if op != "Relu" && op != "LeakyRelu" && op != "Tanh" && op != "Sigmoid" {
+        fail problem("unsupported fused activation '$op'")
+    }
+    unary(Node { op, attrs: [Attribute { name: "alpha", float_value: alpha }] }, y)?
+}
+
+priv fn fused_gelu(n: Node, a: Vec<view Tensor>) -> Tensor fails { Error } {
+    require_float(a[0])?
+    let activation = Node { op: "Gelu" }
+    if n.op == "com.microsoft.FastGelu" {
+        activation.attrs.push(Attribute { name: "approximate", text: "tanh" })
+    } else if n.op == "com.microsoft.QuickGelu" {
+        activation.op = "Swish"
+        activation.attrs.push(Attribute { name: "alpha", float_value: float_attr(n, "alpha", 1.702) })
+    }
+    if !present(n, 1) { return unary(activation, a[0])? }
+    let x = binary(Node { op: "Add" }, a[0], a[1])?
+    if x.dims != a[0].dims { fail problem("invalid GELU bias shape") }
+    unary(activation, x)?
+}
+
+priv fn skip_norm(n: Node, a: Vec<view Tensor>) -> Vec<Tensor> fails { Error } {
+    let rms = n.op == "com.microsoft.SkipSimplifiedLayerNormalization"
+    let bias: u64 = if rms { 3 } else { 4 }
+    let op = if rms { "RMSNormalization" } else { "LayerNormalization" }
+    let sum = binary(Node { op: "Add" }, a[0], a[1])?
+    if present(n, bias) { sum = binary(Node { op: "Add" }, sum, a[bias])? }
+    if sum.dims != a[0].dims { fail problem("invalid residual or bias shape") }
+    let step = Node {
+        op, sources: [1, 2, if !rms && present(n, 3) { 3 } else { 0 }],
+        attrs: [Attribute { name: "epsilon", float_value: float_attr(n, "epsilon", 1e-12) }],
+    }
+    let outputs = {
+        let inputs: Vec<view Tensor> = []
+        let data: view Tensor = sum
+        let scale: view Tensor = a[2]
+        let beta: view Tensor = a[3]
+        inputs.push(move data)
+        inputs.push(move scale)
+        inputs.push(move beta)
+        layer_norm(step, inputs)?
+    }
+    if n.targets.len() == 4 { outputs.push(move sum) }
+    outputs
+}
+
+// Scalar activation quantization and scalar or per-column weight parameters.
+priv fn byte_matmul(x: Tensor, w: Tensor, xs: Tensor, ws: Tensor, xz: Tensor, wz: Tensor, bias: Tensor) -> Tensor fails { Error } {
+    let scale = scalar_scale(xs)?
+    check_scale(ws)?
+    same_type(xs, ws)?
+    if w.dims.len() < 2 { fail problem("expected matrix weights") }
+    let cols = w.dims[w.dims.len() - 1]
+    if ws.len() != 1 && ws.len() != cols { fail problem("expected a scalar or one scale per column") }
+    if !(bias.dtype is .Undefined) {
+        same_type(xs, bias)?
+        if bias.len() != cols { fail problem("bias must have one value per column") }
+    }
+    let left = centered(x, xz, false, false)?
+    let right = centered(w, wz, false, true)?
+    let inputs: Vec<view Tensor> = []
+    let l: view Tensor = left
+    let r: view Tensor = right
+    inputs.push(move l)
+    inputs.push(move r)
+    let y = matrix(Node { op: "MatMul" }, inputs)?
+    y.dtype = xs.dtype
+    for j in 0..y.len() {
+        let col = j % cols
+        let add = if bias.dtype is .Undefined { 0.0 } else { bias.f[col] }
+        y.f[j] = y.f[j] * scale * ws.f[col % ws.len()] + add
+    }
+    y
+}
+
+priv fn fused_quantized(n: Node, a: Vec<view Tensor>) -> Tensor fails { Error } {
+    if n.op == "com.microsoft.DynamicQuantizeMatMul" {
+        let q = dynamic_quantize(a[0])?
+        return byte_matmul(q[0], a[1], q[1], a[2], q[2], a[3], a[4])?
+    }
+    byte_matmul(a[0], a[1], a[2], a[3], a[4], a[5], a[6])?
+}

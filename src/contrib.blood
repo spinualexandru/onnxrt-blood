@@ -1,0 +1,50 @@
+/// Microsoft-domain kernels used by quantized ONNX Runtime exports.
+namespace onnxrt
+
+priv fn scalar_scale(x: Tensor) -> f64 fails { Error } {
+    check_scale(x)?
+    if x.len() != 1 { fail problem("expected a scalar quantization scale") }
+    x.f[0]
+}
+
+priv fn byte_point(x: Tensor, t: DType) -> i64 fails { Error } {
+    if x.dtype is .Undefined { return 0 }
+    if x.dtype != t || x.len() != 1 { fail problem("invalid scalar zero point") }
+    x.i[0]
+}
+
+priv fn dequantize_bytes(x: Tensor, scale: Tensor, point: Tensor) -> Tensor fails { Error } {
+    if !(x.dtype is .UInt8 | .Int8) { fail problem("expected a byte tensor") }
+    let factor = scalar_scale(scale)?
+    let zero = byte_point(point, x.dtype)?
+    let y = zeros(.Double, x.dims.clone())?
+    for j in 0..x.len() { y.f[j] = (x.i[j] - zero).to_f64() * factor }
+    y
+}
+
+priv fn contrib(n: Node, a: Vec<view Tensor>) -> Tensor fails { Error } {
+    let x = dequantize_bytes(a[0], a[1], a[2])?
+    let pair = n.op == "com.microsoft.QLinearAdd" || n.op == "com.microsoft.QLinearMul"
+    let output: u64 = if pair { 6 } else { 3 }
+    let scale = scalar_scale(a[output])?
+    let t = if present(n, output + 1) { a[output + 1].dtype } else { a[0].dtype }
+    if !(t is .Int8 | .UInt8) { fail problem("expected a byte output type") }
+    let zero = byte_point(a[output + 1], t)?
+    let result = if pair {
+        let w = dequantize_bytes(a[3], a[4], a[5])?
+        let op = if n.op.ends_with("Add") { "Add" } else { "Mul" }
+        binary(Node { op }, x, w)?
+    } else if n.op == "com.microsoft.QLinearSigmoid" {
+        unary(Node { op: "Sigmoid" }, x)?
+    } else if n.op == "com.microsoft.QLinearSoftmax" {
+        softmax(Node { op: "Softmax", version: int_attr(n, "opset", 13), attrs: n.attrs.clone() }, x)?
+    } else {
+        if int_attr(n, "channels_last", 0) != 0 { fail problem("only channels-first pooling is supported") }
+        let op = if n.op.ends_with("GlobalAveragePool") { "GlobalAveragePool" } else { "AveragePool" }
+        let pooled = pool(Node { op, attrs: n.attrs.clone() }, x)?
+        pooled.pop() ?? Tensor {}
+    }
+    let y = zeros(t, result.dims.clone())?
+    for j in 0..y.len() { y.i[j] = quantum(t, result.f[j] / scale, zero)? }
+    y
+}

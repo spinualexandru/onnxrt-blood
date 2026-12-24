@@ -1,0 +1,125 @@
+namespace onnxrt
+
+// Exercise the real validation, optional-input padding and kernel dispatcher.
+priv fn kernel_test(move node: Node, move xs: Vec<Tensor>, outputs: u64) -> Vec<Tensor> fails { Error } {
+    if node.version == 0 { node.version = 18 }
+    let slots: Vec<Tensor> = [Tensor {}]
+    for x in move xs {
+        node.sources.push(if x.dtype is .Undefined { 0 } else { slots.len() })
+        slots.push(move x)
+    }
+    node.targets = Vec.filled(outputs, 1)
+    node.outputs = Vec.filled(outputs, "y")
+    node.kernel = validate_node(node)?
+    let blank = Vec.filled(slots.len(), Tensor {})
+    execute(node, slots, blank)?
+}
+
+test "broadcasting preserves signed integers beyond 53 bits" {
+    let a = Tensor.from_ints(.Int64, [2, 1], [9007199254740993, -5])?
+    let b = Tensor.from_ints(.Int64, [3], [0, 1, 2])?
+    let out = kernel_test(Node { op: "Add" }, [move a, move b], 1)?
+    assert out[0].dims == [2, 3]
+    assert out[0].i == [9007199254740993, 9007199254740994, 9007199254740995, -5, -4, -3]
+    assert broadcast([0, 1], [1, 4])? == [0, 4]
+    assert (try broadcast([2, 3], [4])).is_err()
+}
+
+test "matrix batches broadcast and vector dot products produce scalars" {
+    let a = Tensor.from_floats(.Float, [2, 1, 2], [1.0, 2.0, 3.0, 4.0])?
+    let b = Tensor.from_floats(.Float, [2], [2.0, -1.0])?
+    let dots = kernel_test(Node { op: "MatMul" }, [move a, b.clone()], 1)?
+    assert dots[0].dims == [2, 1]
+    assert dots[0].f == [0.0, 2.0]
+    let dot = kernel_test(Node { op: "MatMul" }, [b.clone(), move b], 1)?
+    assert dot[0].dims.is_empty()
+    assert dot[0].f == [5.0]
+}
+
+test "legacy softmax flattens suffix and current softmax uses one axis" {
+    let x = Tensor.from_floats(.Double, [1, 2, 2], [1000.0, -1000.0, 1000.0, -1000.0])?
+    let n = Node { op: "Softmax", version: 12, attrs: [Attribute { name: "axis", int_value: 1 }] }
+    let before = softmax(n, x)?
+    n.version = 13
+    let after = softmax(n, x)?
+    assert before.f == [0.5, 0.0, 0.5, 0.0]
+    assert after.f == [0.5, 0.5, 0.5, 0.5]
+}
+
+test "slice handles the INT64_MIN end sentinel and rejects zero steps" {
+    let x = Tensor.from_ints(.Int32, [4], [2, 4, 6, 8])?
+    let n = Node { op: "Slice", version: 9, attrs: [
+        Attribute { name: "starts", ints: [-1] },
+        Attribute { name: "ends", ints: [std.i64.MIN] },
+        Attribute { name: "steps", ints: [-2] },
+    ] }
+    let out = kernel_test(n.clone(), [x.clone()], 1)?
+    assert out[0].i == [8, 4]
+    n.attrs[2].ints[0] = 0
+    assert (try kernel_test(move n, [move x], 1)).is_err()
+}
+
+test "grouped convolution keeps channels separate" {
+    let x = Tensor.from_floats(.Float, [1, 2, 3], [1.0, 2.0, 4.0, 5.0, 6.0, 7.0])?
+    let w = Tensor.from_floats(.Float, [2, 1, 2], [1.0, 1.0, 1.0, -1.0])?
+    let n = Node { op: "Conv", attrs: [Attribute { name: "group", int_value: 2 }] }
+    let out = kernel_test(move n, [move x, move w], 1)?
+    assert out[0].dims == [1, 2, 2]
+    assert out[0].f == [3.0, 6.0, -1.0, -1.0]
+}
+
+test "causal attention accounts for cached tokens" {
+    let q = zeros(.Float, [1, 1, 2, 2])?
+    let v = Tensor.from_floats(.Float, [1, 1, 2, 1], [2.0, 7.0])?
+    let past_key = zeros(.Float, [1, 1, 1, 2])?
+    let past_value = Tensor.from_floats(.Float, [1, 1, 1, 1], [0.0])?
+    let node = Node { op: "Attention", version: 23, attrs: [Attribute { name: "is_causal", int_value: 1 }] }
+    let out = kernel_test(move node, [q.clone(), move q, move v, Tensor {}, move past_key, move past_value], 3)?
+    assert out[0].f[0] == 1.0
+    assert (out[0].f[1] - 3.0).abs() < 1e-12
+    assert out[2].f == [0.0, 2.0, 7.0]
+}
+
+test "quantization rounds ties to even and saturates to signed bytes" {
+    let x = Tensor.from_floats(.Float, [6], [-300.0, -1.5, -0.5, 0.5, 2.5, 200.0])?
+    let scale = Tensor.from_floats(.Float, [], [1.0])?
+    let zero = Tensor.from_ints(.Int8, [], [0])?
+    let out = kernel_test(Node { op: "QuantizeLinear" }, [move x, move scale, move zero], 1)?
+    assert out[0].i == [-128, -2, 0, 0, 2, 127]
+}
+
+test "reject indices outside the negative and positive index range" {
+    let x = zeros(.Float, [2, 3])?
+    let ids = Tensor.from_ints(.Int64, [2], [-2, 1])?
+    assert gather(Node {}, x, ids)?.dims == [2, 3]
+    ids.i[0] = -3
+    assert (try gather(Node {}, x, ids)).is_err()
+    ids.i[0] = 2
+    assert (try gather(Node {}, x, ids)).is_err()
+}
+
+test "ill-formed shape operators and integer division fail cleanly" {
+    let x = Tensor.from_ints(.Int32, [2], [0, 1])?
+    let spec = Tensor.from_ints(.Int64, [2], [-1, -1])?
+    assert (try kernel_test(Node { op: "Reshape" }, [x.clone(), move spec], 1)).is_err()
+    assert (try kernel_test(Node { op: "Transpose", attrs: [Attribute { name: "perm", ints: [3] }] }, [x.clone()], 1)).is_err()
+    assert (try kernel_test(Node { op: "Div" }, [x.clone(), move x], 1)).is_err()
+}
+
+test "quantized convolution uses float32 rescaling at a rounding boundary" {
+    // At full double precision this scales to 35.499998056. The CPU
+    // provider's float32 product is 35.5, which rounds to 36.
+    let x = zeros(.UInt8, [1, 1, 1])?
+    let xs = Tensor.from_floats(.Float, [], [0.01865844801068306])?
+    let xz = zeros(.UInt8, [])?
+    let w = zeros(.Int8, [1, 1, 1])?
+    let ws = Tensor.from_floats(.Float, [1], [0.0005556907271966338])?
+    let wz = zeros(.Int8, [1])?
+    let ys = Tensor.from_floats(.Float, [], [0.017607755959033966])?
+    let yz = zeros(.UInt8, [])?
+    let bias = Tensor.from_ints(.Int32, [1], [60287])?
+    let out = kernel_test(Node { op: "QLinearConv" }, [
+        move x, move xs, move xz, move w, move ws, move wz, move ys, move yz, move bias,
+    ], 1)?
+    assert out[0].i[0] == 36
+}

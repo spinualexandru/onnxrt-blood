@@ -1,0 +1,161 @@
+namespace onnxrt
+
+// Softmax-13 works along a single axis. Earlier opsets flatten the suffix.
+priv fn softmax(n: Node, x: Tensor) -> Tensor fails { Error } {
+    require_float(x)?
+    let legacy = n.version < 13
+    let axis = axis_index(int_attr(n, "axis", if legacy { 1 } else { -1 }), x.dims.len())?
+    let inner = if legacy { 1 } else { product(x.dims.view_of()[axis + 1..x.dims.len()]) }
+    let width = if legacy { product(x.dims.view_of()[axis..x.dims.len()]) } else { x.dims[axis] }
+    let y = zeros(x.dtype, x.dims.clone())?
+    if y.len() == 0 { return y }
+    for j in 0..x.len() / width {
+        let start = (j / inner) * inner * width + j % inner
+        let peak = start
+        for k in 1..width {
+            let at = start + k * inner
+            if x.f[at] > x.f[peak] { peak = at }
+        }
+        if n.op == "Hardmax" {
+            y.f[peak] = 1.0
+            continue
+        }
+        let sum: f64 = 0.0
+        for k in 0..width {
+            let at = start + k * inner
+            y.f[at] = (x.f[at] - x.f[peak]).exp()
+            sum += y.f[at]
+        }
+        if n.op == "LogSoftmax" {
+            let log_sum = sum.ln()
+            for k in 0..width {
+                let at = start + k * inner
+                y.f[at] = x.f[at] - x.f[peak] - log_sum
+            }
+        } else {
+            for k in 0..width { y.f[start + k * inner] /= sum }
+        }
+    }
+    y
+}
+
+priv fn greater_at(x: Tensor, first: u64, second: u64) -> bool {
+    if x.dtype.is_float() { return x.f[first] > x.f[second] }
+    if x.dtype is .UInt64 { return x.i[first].cast_unsigned() > x.i[second].cast_unsigned() }
+    x.i[first] > x.i[second]
+}
+
+priv fn arg_extreme(n: Node, x: Tensor) -> Tensor fails { Error } {
+    let a = axis_index(int_attr(n, "axis", 0), x.dims.len())?
+    let width = x.dims[a]
+    if width == 0 { fail problem("arg reduction over empty axis") }
+    let last = int_attr(n, "select_last_index", 0) != 0
+    let largest = n.op == "ArgMax"
+    let inner = product(x.dims.view_of()[a + 1..x.dims.len()])
+    let shape: Vec<u64> = []
+    for j in 0..x.dims.len() {
+        if j != a { shape.push(x.dims[j]) } else if int_attr(n, "keepdims", 1) != 0 { shape.push(1) }
+    }
+    let y = zeros(.Int64, move shape)?
+    for j in 0..y.len() {
+        let start = (j / inner) * inner * width + j % inner
+        let best: u64 = 0
+        for k in 1..width {
+            let pos = start + k * inner
+            let prev = start + best * inner
+            let better = if largest { greater_at(x, pos, prev) } else { greater_at(x, prev, pos) }
+            let tie = !greater_at(x, prev, pos) && !greater_at(x, pos, prev)
+            if better || (last && tie) { best = k }
+        }
+        y.i[j] = best.to_i64()
+    }
+    y
+}
+
+priv fn reduce(n: Node, a: Vec<view Tensor>) -> Tensor fails { Error } {
+    let x = a[0]
+    let axes = axes_input(n, a, 1, "axes")?
+    if axes.is_empty() && int_attr(n, "noop_with_empty_axes", 0) != 0 { return x.to_owned() }
+    let rank = x.dims.len()
+    let mask = if axes.is_empty() { Vec.filled(rank, true) } else { axes_mask(axes, rank)? }
+    let keep = int_attr(n, "keepdims", 1) != 0
+    let shape: Vec<u64> = []
+    let steps = Vec.filled<u64>(rank, 0)
+    let size: u64 = 1
+    let width: u64 = 1
+    for j in 0..rank {
+        if !mask[j] { shape.push(x.dims[j]) } else if keep { shape.push(1) }
+        let k = rank - 1 - j
+        if mask[k] { width *= x.dims[k] } else { steps[k] = size; size *= x.dims[k] }
+    }
+    let y = zeros(x.dtype, move shape)?
+    let op = n.op
+    let peaks: Vec<f64> = []
+    if op == "ReduceLogSumExp" {
+        require_float(x)?
+        peaks = Vec.filled(size, std.f64.NEG_INFINITY)
+        for j in 0..x.len() {
+            let k = offset(j, x.dims, steps)
+            peaks[k] = std.f64.maximum(peaks[k], x.f[j])
+        }
+    }
+    if x.dtype.is_float() {
+        let init: f64 = match op {
+            "ReduceProd" => 1.0,
+            "ReduceMax" => std.f64.NEG_INFINITY,
+            "ReduceMin" => std.f64.INFINITY,
+            _ => 0.0,
+        }
+        for v in mut y.f { v = init }
+        for j in 0..x.len() {
+            let k = offset(j, x.dims, steps)
+            let v = x.f[j]
+            y.f[k] = match op {
+                "ReduceMax" => std.f64.maximum(y.f[k], v),
+                "ReduceMin" => std.f64.minimum(y.f[k], v),
+                "ReduceProd" => y.f[k] * v,
+                "ReduceL1" => y.f[k] + v.abs(),
+                "ReduceSumSquare" | "ReduceL2" => y.f[k] + v * v,
+                "ReduceLogSumExp" => y.f[k] + (v - peaks[k]).exp(),
+                _ => y.f[k] + v,
+            }
+        }
+        for k in 0..size {
+            y.f[k] = match op {
+                "ReduceMean" => y.f[k] / width.to_f64(),
+                "ReduceLogSum" => y.f[k].ln(),
+                "ReduceLogSumExp" => if peaks[k].is_infinite() { peaks[k] } else { peaks[k] + y.f[k].ln() },
+                "ReduceL2" => y.f[k].sqrt(),
+                _ => y.f[k],
+            }
+        }
+    } else {
+        if width == 0 || op == "ReduceLogSum" || op == "ReduceL2" || x.dtype is .UInt64 {
+            fail problem("unsupported integer reduction")
+        }
+        let init: i64 = match op {
+            "ReduceProd" => 1,
+            "ReduceMax" => std.i64.MIN,
+            "ReduceMin" => std.i64.MAX,
+            _ => 0,
+        }
+        for v in mut y.i { v = init }
+        for j in 0..x.len() {
+            let k = offset(j, x.dims, steps)
+            let v = x.i[j]
+            y.i[k] = match op {
+                "ReduceMax" => std.num.max(y.i[k], v),
+                "ReduceMin" => std.num.min(y.i[k], v),
+                "ReduceProd" => y.i[k].wrapping_mul(v),
+                "ReduceL1" => y.i[k].wrapping_add(v.unsigned_abs().cast_signed()),
+                "ReduceSumSquare" => y.i[k].wrapping_add(v.wrapping_mul(v)),
+                _ => y.i[k].wrapping_add(v),
+            }
+        }
+        for v in mut y.i {
+            if op == "ReduceMean" { v /= width.to_i64() }
+            v = narrow_int(x.dtype, v)
+        }
+    }
+    y
+}

@@ -1,0 +1,79 @@
+namespace onnxrt
+
+priv fn matrix(n: Node, a: Vec<view Tensor>) -> Tensor fails { Error } {
+    let x = a[0]
+    let w = a[1]
+    let gemm = n.op == "Gemm" || n.op == "com.microsoft.FusedGemm"
+    let fused = n.op == "com.microsoft.FusedMatMul"
+    if fused {
+        require_float(x)?
+        if int_attr(n, "transBatchA", 0) != 0 || int_attr(n, "transBatchB", 0) != 0 {
+            fail problem("FusedMatMul batch transposition is unsupported")
+        }
+    }
+    same_type(x, w)?
+    if x.dims.is_empty() || w.dims.is_empty() { fail problem("matrix inputs need rank >= 1") }
+    if gemm && (x.dims.len() != 2 || w.dims.len() != 2 || !x.dtype.is_float()) {
+        fail problem("Gemm needs rank-2 floating point inputs")
+    }
+    let ta = (gemm || fused) && int_attr(n, "transA", 0) != 0
+    let tb = (gemm || fused) && int_attr(n, "transB", 0) != 0
+    let alpha = float_attr(n, "alpha", 1.0)
+    let beta = float_attr(n, "beta", 1.0)
+    let left_vec = x.dims.len() == 1
+    let right_vec = w.dims.len() == 1
+    if (ta && left_vec) || (tb && right_vec) { fail problem("cannot transpose a vector operand") }
+    let left: Vec<u64> = if left_vec { [1, x.dims[0]] } else { x.dims.clone() }
+    let right: Vec<u64> = if right_vec { [w.dims[0], 1] } else { w.dims.clone() }
+    let p = left.len() - 2
+    let q = right.len() - 2
+    let m = if ta { left[p + 1] } else { left[p] }
+    let k = if ta { left[p] } else { left[p + 1] }
+    let inner = if tb { right[q + 1] } else { right[q] }
+    let cols = if tb { right[q] } else { right[q + 1] }
+    if k != inner { fail problem("matrix inner dimensions $k and $inner differ") }
+    let batch = broadcast(left.view_of()[0..p], right.view_of()[0..q])?
+    let sa = aligned(left.view_of()[0..p], batch)?
+    let sb = aligned(right.view_of()[0..q], batch)?
+    let shape = batch.clone()
+    if !left_vec { shape.push(m) }
+    if !right_vec { shape.push(cols) }
+    let y = zeros(x.dtype, move shape)?
+    if present(n, 2) {
+        let c = a[2]
+        same_type(x, c)?
+        let sc = aligned(c.dims, y.dims)?
+        if beta != 0.0 {
+            for j in 0..y.len() { y.f[j] = beta * c.f[offset(j, y.dims, sc)] }
+        }
+    }
+    if y.len() == 0 || k == 0 { return y }
+    let trans_a: blas.Transpose = if ta { .Trans } else { .NoTrans }
+    let trans_b: blas.Transpose = if tb { .Trans } else { .NoTrans }
+    for b in 0..product(batch) {
+        let ax = offset(b, batch, sa) * m * k
+        let bw = offset(b, batch, sb) * k * cols
+        let cy = b * m * cols
+        if x.dtype.is_float() {
+            let block = y.f.items.slice_mut(cy, cy + m * cols)
+            provide { blas.Ref } {
+                let status = try blas.Blas.dgemm(trans_a, trans_b, m, cols, k, alpha,
+                    x.f.view_of()[ax..ax + m * k], left[p + 1],
+                    w.f.view_of()[bw..bw + k * cols], right[q + 1],
+                    1.0, mut block, cols)
+                if status.is_err() { fail problem("invalid BLAS matrix layout") }
+            }
+        } else {
+            for row in 0..m {
+                for col in 0..cols {
+                    let sum: i64 = 0
+                    for j in 0..k {
+                        sum = sum.wrapping_add(x.i[ax + row * k + j].wrapping_mul(w.i[bw + j * cols + col]))
+                    }
+                    y.i[cy + row * cols + col] = narrow_int(x.dtype, sum)
+                }
+            }
+        }
+    }
+    y
+}

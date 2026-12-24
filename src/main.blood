@@ -1,0 +1,177 @@
+/// CLI for running a model with JSON or standalone TensorProto feeds.
+namespace onnxrt
+
+priv const HELP: str = "Usage\n  onnxrt inspect MODEL.onnx [--data KEY=FILE]\n  onnxrt run MODEL.onnx [--data KEY=FILE] [--out DIR] [--fetch NAME] [NAME=FILE.json | NAME=FILE.pb | FILE.pb ...]\n"
+
+priv fn json_input(data: [u8], dtype: DType) -> Tensor fails { Error, std.json.Bad } {
+    let c = std.json.Cursor.new(data)
+    let document = std.json.Cursor.new(data)
+    document.skip_value()?
+    if !document.at_end() { fail problem("unexpected trailing JSON input") }
+    let shape: Vec<u64> = c.field("shape")?.decode()?
+    if dtype.is_float() {
+        let values: Vec<f64> = c.field("data")?.decode()?
+        return Tensor.from_floats(dtype, move shape, move values)?
+    }
+    if dtype is .UInt64 {
+        let values: Vec<u64> = c.field("data")?.decode()?
+        return Tensor.from_ints(dtype, move shape, [v.cast_signed() for v in values])?
+    }
+    if dtype is .Bool {
+        let values: Vec<bool> = c.field("data")?.decode()?
+        return Tensor.from_ints(dtype, move shape, [bit(v) for v in values])?
+    }
+    let values: Vec<i64> = c.field("data")?.decode()?
+    Tensor.from_ints(dtype, move shape, move values)?
+}
+
+priv fn json_tensor(x: Tensor) -> str fails { Error } {
+    let data = if x.dtype().is_float() {
+        for v in x.floats() { if !v.is_finite() { fail problem("nonfinite JSON output, use --out for TensorProto files") } }
+        std.json.encode(x.f)
+    } else if x.dtype is .Bool {
+        let values: Vec<bool> = [v != 0 for v in x.i]
+        std.json.encode(values)
+    } else if x.dtype is .UInt64 {
+        let values: Vec<u64> = [v.cast_unsigned() for v in x.i]
+        std.json.encode(values)
+    } else { std.json.encode(x.i) }
+    "{\"type\":\"${x.dtype.name()}\",\"shape\":${std.json.encode(x.dims)},\"data\":$data}"
+}
+
+priv fn display_shape(info: ValueInfo) -> str {
+    if !info.known_rank { return "unknown rank" }
+    let dims: Vec<str> = []
+    for j in 0..info.dims.len() {
+        if info.dims[j] >= 0 { dims.push("${info.dims[j]}") }
+        else if !info.symbols[j].is_empty() { dims.push(info.symbols[j].clone()) }
+        else { dims.push("?") }
+    }
+    let joined = std.text.join(dims, ", ")
+    "[$joined]"
+}
+
+priv fn inspect(s: InferenceSession) -> str {
+    let text = "${s.name()}   IR ${s.ir_version()}   opset ${s.opset()}\n"
+    for input in s.inputs() {
+        let optional = if input.has_default { " (default)" } else { "" }
+        text.push("input   ${input.name}  ${input.dtype.name()} ${display_shape(input)}$optional\n")
+    }
+    for output in s.outputs() {
+        text.push("output  ${output.name}  ${output.dtype.name()} ${display_shape(output)}\n")
+    }
+    text
+}
+
+priv fn feed_type(s: InferenceSession, key: str) -> DType fails { Error } {
+    for info in s.inputs() {
+        if info.name == key { return info.dtype }
+    }
+    fail problem("unknown input '$key'")
+}
+
+priv fn cli(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { Error, std.sys.IoError, std.json.Bad } {
+    if args.len() < 2 || (args[0] != "run" && args[0] != "inspect") { fail problem(HELP.clone()) }
+    let j: u64 = 2
+    let blobs: Map<str, Vec<u8>> = Map.new()
+    while j < args.len() && args[j] == "--data" {
+        if j + 1 >= args.len() { fail problem("--data needs KEY=FILE") }
+        let spec = args[j + 1]
+        let split = spec.find("=") ?? spec.len()
+        if split == 0 || split + 1 >= spec.len() { fail problem("--data needs KEY=FILE") }
+        let key = spec[0..split].clone()
+        if blobs.contains(key) { fail problem("duplicate external data '$key'") }
+        blobs.insert(move key, std.sys.Fs.read(spec[split + 1..spec.len()])?)
+        j += 2
+    }
+    let s = if blobs.len() == 0 { InferenceSession.open(args[1])? }
+        else { InferenceSession.from_bytes_with_data(std.sys.Fs.read(args[1])?, blobs)? }
+    if args[0] == "inspect" {
+        if j != args.len() { fail problem("unexpected inspect argument") }
+        std.sys.Stdio.write_out(inspect(s))?
+        return
+    }
+    let feeds: Map<str, Tensor> = Map.new()
+    let dir = ""
+    let fetches: Vec<str> = []
+    let pos: u64 = 0
+    while j < args.len() {
+        let operand = args[j]
+        j += 1
+        if operand == "--fetch" {
+            if j >= args.len() { fail problem("--fetch needs an output name") }
+            fetches.push(args[j].clone())
+            j += 1
+            continue
+        }
+        if operand == "--out" {
+            if j >= args.len() || args[j].is_empty() { fail problem("--out needs a directory") }
+            dir = args[j].clone()
+            j += 1
+            continue
+        }
+        let sep = operand.find("=") ?? operand.len()
+        let (key, path) = if sep < operand.len() {
+            (operand[0..sep].clone(), operand[sep + 1..operand.len()].clone())
+        } else {
+            while pos < s.inputs.len() && (s.inputs[pos].has_default || feeds.contains(s.inputs[pos].name)) {
+                pos += 1
+            }
+            if pos >= s.inputs.len() { fail problem("too many positional inputs") }
+            let input_name = s.inputs[pos].name.clone()
+            pos += 1
+            (move input_name, operand.clone())
+        }
+        if feeds.contains(key) { fail problem("duplicate input '$key'") }
+        let dtype = feed_type(s, key)?
+        let data = std.sys.Fs.read(path)?
+        let x = if path.ends_with(".json") { json_input(data, dtype)? } else { Tensor.decode(data)? }
+        feeds.insert(move key, move x)
+    }
+    let outputs = s.run_selected(move feeds, fetches)?
+    if fetches.is_empty() { for info in s.outputs { fetches.push(info.name.clone()) } }
+    if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
+    let json = "{"
+    for k in 0..fetches.len() {
+        let key = fetches[k]
+        let .Some(value) = outputs.get_view(key) else { fail problem("missing output '$key'") }
+        if dir.is_empty() {
+            if k != 0 { json.push(",") }
+            json.push(std.json.encode(key))
+            json.push(":")
+            json.push(json_tensor(value)?)
+        } else {
+            let path = std.path.join(dir, "output_$k.pb")
+            std.sys.Fs.write(path, value.encode(key))?
+        }
+    }
+    if dir.is_empty() {
+        json.push("}\n")
+        std.sys.Stdio.write_out(json)?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.is_empty() || args[0] == "--help" {
+            std.sys.Stdio.write_out(HELP) catch { std.sys.IoError { .. } => return 1 }
+            return 0
+        }
+        cli(args) catch {
+            Error { message } => {
+                std.sys.Stdio.eprintln("onnxrt: $message")
+                return 1
+            },
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("onnxrt: $path ($kind)")
+                return 1
+            },
+            std.json.Bad { at, expected, .. } => {
+                std.sys.Stdio.eprintln("onnxrt: invalid JSON at byte $at, expected $expected")
+                return 1
+            },
+        }
+        0
+    }
+}

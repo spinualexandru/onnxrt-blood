@@ -1,0 +1,237 @@
+namespace onnxrt
+
+priv fn clamp_bound(v: i64, size: i64, low: i64, high: i64) -> i64 {
+    let k = if v < 0 { v + size } else { v }
+    std.num.min(high, std.num.max(low, k))
+}
+
+priv fn shape_of(n: Node, x: Tensor) -> Tensor fails { Error } {
+    if n.op == "Size" { return Tensor.from_ints(.Int64, [], [x.len().to_i64()])? }
+    let rank = x.dims.len().to_i64()
+    let start = clamp_bound(int_attr(n, "start", 0), rank, 0, rank).to_u64()
+    let end = clamp_bound(int_attr(n, "end", rank), rank, 0, rank).to_u64()
+    let dims: Vec<i64> = []
+    for j in start..end { dims.push(x.dims[j].to_i64()) }
+    Tensor.from_ints(.Int64, [dims.len()], move dims)?
+}
+
+priv fn reshape_dims(n: Node, x: Tensor, spec: [i64]) -> Vec<u64> fails { Error } {
+    let allow_zero = int_attr(n, "allowzero", 0) != 0
+    let shape: Vec<u64> = []
+    let infer = spec.len()
+    for j in 0..spec.len() {
+        let v = spec[j]
+        if v == -1 && infer == spec.len() {
+            infer = j
+            shape.push(1)
+        } else if v < 0 { fail problem("invalid or repeated inferred dimension") }
+        else if v == 0 && !allow_zero {
+            if j >= x.dims.len() { fail problem("cannot copy missing dimension $j") }
+            shape.push(x.dims[j])
+        } else { shape.push(v.to_u64()) }
+    }
+    let size = count(shape)?
+    if infer < spec.len() {
+        if size == 0 || x.len() % size != 0 { fail problem("cannot infer dimension") }
+        shape[infer] = x.len() / size
+    }
+    shape
+}
+
+priv fn reshape(n: Node, a: Vec<view Tensor>) -> Tensor fails { Error } {
+    let x = a[0]
+    let rank = x.dims.len()
+    let shape: Vec<u64> = []
+    if n.op == "Flatten" {
+        let raw = int_attr(n, "axis", 1)
+        let axis = if raw == rank.to_i64() { rank } else { axis_index(raw, rank)? }
+        shape = [product(x.dims.view_of()[0..axis]), product(x.dims.view_of()[axis..rank])]
+    } else {
+        let spec = axes_input(n, a, 1, "axes")?
+        if n.op == "Reshape" {
+            shape = reshape_dims(n, x, spec)?
+        } else if n.op == "Squeeze" {
+            let mask = axes_mask(spec, rank)?
+            let all = !present(n, 1) && attr(n, "axes").is_none()
+            for j in 0..rank {
+                if mask[j] && x.dims[j] != 1 { fail problem("squeezed dimension must equal one") }
+                if !mask[j] && !(all && x.dims[j] == 1) { shape.push(x.dims[j]) }
+            }
+        } else {
+            if rank + spec.len() > MAX_RANK { fail problem("rank limit exceeded") }
+            let mask = axes_mask(spec, rank + spec.len())?
+            let k: u64 = 0
+            for added in mask {
+                if added { shape.push(1) } else { shape.push(x.dims[k]); k += 1 }
+            }
+        }
+    }
+    if count(shape)? != x.len() { fail problem("cannot reshape ${x.dims} to $shape") }
+    let y = x.to_owned()
+    y.dims = move shape
+    y
+}
+
+priv fn transpose(n: Node, x: Tensor) -> Tensor fails { Error } {
+    let perm = ints_attr(n, "perm")
+    let rank = x.dims.len()
+    if !perm.is_empty() && perm.len() != rank { fail problem("invalid permutation length") }
+    let shape: Vec<u64> = []
+    let steps: Vec<u64> = []
+    let base = strides(x.dims)
+    let seen: Set<u64> = []
+    for j in 0..rank {
+        let k = if perm.is_empty() { rank - 1 - j } else { axis_index(perm[j], rank)? }
+        if !seen.insert(k) { fail problem("duplicate permutation index") }
+        shape.push(x.dims[k])
+        steps.push(base[k])
+    }
+    let y = zeros(x.dtype, shape.clone())?
+    for j in 0..y.len() { copy_at(mut y, j, x, offset(j, shape, steps)) }
+    y
+}
+
+priv fn expand(n: Node, a: Vec<view Tensor>) -> Tensor fails { Error } {
+    let x = a[0]
+    let target = dimensions(axes_input(n, a, 1, "shape")?)?
+    if n.op == "Tile" {
+        if target.len() != x.dims.len() { fail problem("Tile repeats must match input rank") }
+        for j in 0..target.len() { target[j] *= x.dims[j] }
+        let y = zeros(x.dtype, target.clone())?
+        let base = strides(x.dims)
+        let steps = strides(target)
+        for j in 0..y.len() {
+            let pos: u64 = 0
+            for k in 0..target.len() { pos += (j / steps[k]) % x.dims[k] * base[k] }
+            copy_at(mut y, j, x, pos)
+        }
+        return y
+    }
+    let shape = broadcast(x.dims, target)?
+    let steps = aligned(x.dims, shape)?
+    let y = zeros(x.dtype, shape.clone())?
+    for j in 0..y.len() { copy_at(mut y, j, x, offset(j, shape, steps)) }
+    y
+}
+
+priv fn fill_shape(n: Node, x: Tensor) -> Tensor fails { Error } {
+    require_indices(x)?
+    if x.dims.len() != 1 { fail problem("shape must be a vector") }
+    let shape = dimensions(x.i)?
+    if attr(n, "value") is .Some(a) {
+        if a.tensor.len() != 1 { fail problem("ConstantOfShape value must contain one element") }
+        let y = zeros(a.tensor.dtype, move shape)?
+        for j in 0..y.len() { copy_at(mut y, j, a.tensor, 0) }
+        return y
+    }
+    zeros(.Float, move shape)?
+}
+
+priv fn concat(n: Node, a: Vec<view Tensor>) -> Tensor fails { Error } {
+    let x = a[0]
+    let rank = x.dims.len()
+    let axis = axis_index(int_attr(n, "axis", 0), rank)?
+    let shape = x.dims.clone()
+    shape[axis] = 0
+    for j in 0..n.sources.len() {
+        let z = a[j]
+        same_type(x, z)?
+        if z.dims.len() != rank { fail problem("Concat input ranks differ") }
+        for k in 0..rank {
+            if k != axis && z.dims[k] != x.dims[k] { fail problem("Concat dimensions differ") }
+        }
+        shape[axis] += z.dims[axis]
+    }
+    let y = zeros(x.dtype, move shape)?
+    if y.len() == 0 { return y }
+    let outer = product(x.dims.view_of()[0..axis])
+    let dst: u64 = 0
+    for row in 0..outer {
+        for j in 0..n.sources.len() {
+            let width = a[j].len() / outer
+            for k in 0..width {
+                copy_at(mut y, dst, a[j], row * width + k)
+                dst += 1
+            }
+        }
+    }
+    y
+}
+
+priv fn split_tensor(n: Node, a: Vec<view Tensor>) -> Vec<Tensor> fails { Error } {
+    let x = a[0]
+    let axis = axis_index(int_attr(n, "axis", 0), x.dims.len())?
+    let width = x.dims[axis]
+    let num = n.outputs.len()
+    let lengths = axes_input(n, a, 1, "split")?
+    if lengths.is_empty() {
+        if int_attr(n, "num_outputs", num.to_i64()) != num.to_i64() { fail problem("split count mismatch") }
+        let part = (width + num - 1) / num
+        if part * (num - 1) > width { fail problem("cannot split into requested parts") }
+        for j in 0..num {
+            lengths.push((if j + 1 == num { width - part * j } else { part }).to_i64())
+        }
+    }
+    if lengths.len() != num { fail problem("expected $num split sizes") }
+    let outer = product(x.dims.view_of()[0..axis])
+    let inner = product(x.dims.view_of()[axis + 1..x.dims.len()])
+    let out: Vec<Tensor> = []
+    let start: u64 = 0
+    for length in lengths {
+        if length < 0 || length.to_u64() > width - start { fail problem("invalid split size") }
+        let part = length.to_u64()
+        let shape = x.dims.clone()
+        shape[axis] = part
+        let y = zeros(x.dtype, move shape)?
+        for i in 0..outer {
+            for j in 0..part * inner { copy_at(mut y, i * part * inner + j, x, (i * width + start) * inner + j) }
+        }
+        out.push(move y)
+        start += part
+    }
+    if start != width { fail problem("split sizes do not cover axis") }
+    out
+}
+
+priv fn slice_tensor(n: Node, a: Vec<view Tensor>) -> Tensor fails { Error } {
+    let x = a[0]
+    let starts = axes_input(n, a, 1, "starts")?
+    let ends = axes_input(n, a, 2, "ends")?
+    let axes = axes_input(n, a, 3, "axes")?
+    let steps = axes_input(n, a, 4, "steps")?
+    if axes.is_empty() { for j in 0..starts.len() { axes.push(j.to_i64()) } }
+    if steps.is_empty() { steps = Vec.filled(starts.len(), 1) }
+    if starts.len() != ends.len() || axes.len() != starts.len() || steps.len() != starts.len() {
+        fail problem("Slice parameter lengths differ")
+    }
+    let rank = x.dims.len()
+    axes_mask(axes, rank)?
+    let shape = x.dims.clone()
+    let origin = Vec.filled<i64>(rank, 0)
+    let stride = Vec.filled<i64>(rank, 1)
+    for j in 0..axes.len() {
+        let axis = axis_index(axes[j], rank)?
+        let d = x.dims[axis].to_i64()
+        let step = steps[j]
+        if step == 0 { fail problem("slice step cannot be zero") }
+        if d == 0 { continue }
+        let start = clamp_bound(starts[j], d, 0, if step > 0 { d } else { d - 1 })
+        let end = clamp_bound(ends[j], d, if step > 0 { 0 } else { -1 }, d)
+        let distance = if step > 0 { end - start } else { start - end }
+        shape[axis] = if distance > 0 { 1 + (distance - 1).to_u64() / step.unsigned_abs() } else { 0 }
+        origin[axis] = start
+        stride[axis] = step
+    }
+    let y = zeros(x.dtype, shape.clone())?
+    let target = strides(shape)
+    let base = strides(x.dims)
+    for j in 0..y.len() {
+        let pos: u64 = 0
+        for k in 0..rank {
+            let index = origin[k] + (j / target[k] % shape[k]).to_i64() * stride[k]
+            pos += index.to_u64() * base[k]
+        }
+        copy_at(mut y, j, x, pos)
+    }
+    y
+}

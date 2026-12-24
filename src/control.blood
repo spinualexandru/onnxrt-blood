@@ -1,0 +1,183 @@
+/// Tensor-valued subgraphs use the same validated plan and per-run frame as
+/// the root graph. Parent values referenced by a body are implicit inputs,
+/// so the parent liveness pass keeps them until the control node executes.
+namespace onnxrt
+
+priv fn condition(x: Tensor) -> bool fails { Error } {
+    if !(x.dtype is .Bool) || x.len() != 1 { fail problem("expected a scalar boolean condition") }
+    x.i[0] != 0
+}
+
+priv fn invoke(n: Node, a: Vec<view Tensor>, body: InferenceSession, move inputs: Vec<Tensor>) -> Vec<Tensor> fails { Error } {
+    if inputs.len() != body.inputs.len() { fail problem("subgraph input count mismatch") }
+    let feeds: Map<str, Tensor> = Map.new()
+    let j: u64 = 0
+    for value in move inputs {
+        feeds.insert(body.inputs[j].name.clone(), move value)
+        j += 1
+    }
+    for k in 0..n.captures.len() {
+        let name = n.captures[k]
+        if body.captures.contains(name) {
+            feeds.insert(name.clone(), a[n.inputs.len() + k].to_owned())
+        }
+    }
+    let outputs = body.run(move feeds)?
+    let result: Vec<Tensor> = []
+    for info in body.outputs {
+        let .Some(y) = outputs.remove(info.name) else { fail problem("missing subgraph output '${info.name}'") }
+        result.push(move y)
+    }
+    result
+}
+
+priv fn branch(n: Node, a: Vec<view Tensor>) -> Vec<Tensor> fails { Error } {
+    let index: u64 = if condition(a[0])? { 0 } else { 1 }
+    let body = n.bodies[index]
+    if body.outputs.len() != n.outputs.len() { fail problem("branch output count mismatch") }
+    invoke(n, a, body, [])?
+}
+
+// Accumulate contiguous slices along a new leading dimension. Rank, dtype
+// and element bounds are checked before growing a scan result.
+priv fn append_slice(mut dst: Tensor, move value: Tensor) fails { Error } {
+    if dst.dtype is .Undefined {
+        let shape: Vec<u64> = [1]
+        for d in value.dims { shape.push(d) }
+        count(shape)?
+        value.dims = move shape
+        dst = move value
+        return
+    }
+    same_type(dst, value)?
+    if dst.dims.len() != value.dims.len() + 1 { fail problem("scan rank changed") }
+    for j in 0..value.dims.len() {
+        if dst.dims[j + 1] != value.dims[j] { fail problem("scan shape changed") }
+    }
+    dst.dims[0] += 1
+    count(dst.dims)?
+    for v in value.i { dst.i.push(v) }
+    for v in value.f { dst.f.push(v) }
+}
+
+priv fn finish_scan(move value: Tensor, info: ValueInfo) -> Tensor fails { Error } {
+    if !(value.dtype is .Undefined) { return value }
+    if !info.known_rank { fail problem("cannot infer empty scan shape") }
+    let shape: Vec<u64> = [0]
+    for d in dimensions(info.dims)? { shape.push(d) }
+    zeros(info.dtype, move shape)?
+}
+
+priv fn loop_body(n: Node, a: Vec<view Tensor>) -> Vec<Tensor> fails { Error } {
+    let body = n.bodies[0]
+    if n.inputs.len() < 2 { fail problem("Loop needs trip count and condition slots") }
+    let states = n.inputs.len() - 2
+    if n.outputs.len() < states || body.outputs.len() != n.outputs.len() + 1 || body.inputs.len() != n.inputs.len() {
+        fail problem("Loop body signature mismatch")
+    }
+    let trip = if present(n, 0) { scalar_int(a[0])? } else { std.i64.MAX }
+    let active = !present(n, 1) || condition(a[1])?
+    let carried: Vec<Tensor> = []
+    for j in 0..states {
+        if !present(n, j + 2) { fail problem("missing loop-carried input") }
+        carried.push(a[j + 2].to_owned())
+    }
+    let scans = Vec.filled(n.outputs.len() - states, Tensor {})
+    let iter: i64 = 0
+    while active && iter < trip {
+        if iter == 1_000_000 { fail problem("Loop exceeded iteration limit") }
+        let args: Vec<Tensor> = [Tensor.from_ints(.Int64, [], [iter])?, Tensor.from_ints(.Bool, [], [1])?]
+        for value in move carried { args.push(move value) }
+        carried = []
+        let result = invoke(n, a, body, move args)?
+        let j: u64 = 0
+        for value in move result {
+            if j == 0 { active = condition(value)? }
+            else if j <= states { carried.push(move value) }
+            else { append_slice(mut scans[j - states - 1], move value)? }
+            j += 1
+        }
+        iter += 1
+    }
+    let k = states + 1
+    for value in move scans {
+        carried.push(finish_scan(move value, body.outputs[k])?)
+        k += 1
+    }
+    carried
+}
+
+priv fn scan_slice(x: Tensor, axis: u64, step: u64) -> Tensor fails { Error } {
+    let shape: Vec<u64> = []
+    for k in 0..x.dims.len() { if k != axis { shape.push(x.dims[k]) } }
+    let y = zeros(x.dtype, move shape)?
+    let inner = product(x.dims.view_of()[axis + 1..x.dims.len()])
+    for j in 0..y.len() {
+        let pos = (j / inner * x.dims[axis] + step) * inner + j % inner
+        copy_at(mut y, j, x, pos)
+    }
+    y
+}
+
+priv fn scan_body(n: Node, a: Vec<view Tensor>) -> Vec<Tensor> fails { Error } {
+    if n.version < 9 { fail problem("Scan requires opset 9 or later") }
+    let body = n.bodies[0]
+    let inputs = int_attr(n, "num_scan_inputs", 0)
+    if inputs <= 0 || inputs > n.inputs.len().to_i64() { fail problem("invalid num_scan_inputs") }
+    let num = inputs.to_u64()
+    let states = n.inputs.len() - num
+    if n.outputs.len() < states || body.outputs.len() != n.outputs.len() || body.inputs.len() != n.inputs.len() {
+        fail problem("Scan body signature mismatch")
+    }
+    let count_out = n.outputs.len() - states
+    let axes = spatial_attr(n, "scan_input_axes", num, 0, -64)?
+    let dirs = spatial_attr(n, "scan_input_directions", num, 0, 0)?
+    let out_axes = spatial_attr(n, "scan_output_axes", count_out, 0, -64)?
+    let out_dirs = spatial_attr(n, "scan_output_directions", count_out, 0, 0)?
+    let positions: Vec<u64> = []
+    let len: u64 = 0
+    for j in 0..num {
+        let x = a[states + j]
+        let axis = axis_index(axes[j], x.dims.len())?
+        if j != 0 && len != x.dims[axis] { fail problem("scan axis lengths differ") }
+        len = x.dims[axis]
+        positions.push(axis)
+    }
+    let carried: Vec<Tensor> = []
+    for j in 0..states { carried.push(a[j].to_owned()) }
+    let scans = Vec.filled(count_out, Tensor {})
+    for step in 0..len {
+        for j in 0..num {
+            let at = if dirs[j] == 0 { step } else { len - 1 - step }
+            carried.push(scan_slice(a[states + j], positions[j], at)?)
+        }
+        let result = invoke(n, a, body, move carried)?
+        carried = []
+        let j: u64 = 0
+        for value in move result {
+            if j < states { carried.push(move value) } else { append_slice(mut scans[j - states], move value)? }
+            j += 1
+        }
+    }
+    let j: u64 = 0
+    for result in move scans {
+        let x = finish_scan(move result, body.outputs[states + j])?
+        let axis = axis_index(out_axes[j], x.dims.len())?
+        if axis == 0 && out_dirs[j] == 0 { carried.push(move x) } else {
+            let shape = x.dims.slice(1, axis + 1)
+            shape.push(len)
+            for k in axis + 1..x.dims.len() { shape.push(x.dims[k]) }
+            let y = zeros(x.dtype, move shape)?
+            let inner = product(x.dims.view_of()[axis + 1..x.dims.len()])
+            for k in 0..y.len() {
+                let t = k / inner % len
+                let pos = if out_dirs[j] == 0 { t } else { len - 1 - t }
+                let index = pos * (x.len() / len) + k / inner / len * inner + k % inner
+                copy_at(mut y, k, x, index)
+            }
+            carried.push(move y)
+        }
+        j += 1
+    }
+    carried
+}

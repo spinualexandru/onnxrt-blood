@@ -1,0 +1,130 @@
+namespace onnxrt
+
+priv fn state_input(x: Tensor, optional: Tensor, expected: Vec<u64>) -> Tensor fails { Error } {
+    if optional.dtype is .Undefined { return zeros(x.dtype, expected.clone())? }
+    same_type(x, optional)?
+    if optional.dims != expected { fail problem("initial recurrent state has wrong shape") }
+    optional.clone()
+}
+
+priv fn gate(n: Node, j: u64, value: f64, logistic: bool) -> f64 fails { Error } {
+    let bound = float_attr(n, "clip", std.f64.INFINITY)
+    if bound < 0.0 || bound.is_nan() { fail problem("invalid recurrent clip value") }
+    let v = value.clamp(-bound, bound)
+    if attr(n, "activations") is .Some(acts) {
+        if j >= acts.strings.len() { fail problem("missing activation function") }
+        return match acts.strings[j] {
+            "Sigmoid" => sigmoid(v), "Tanh" => v.tanh(), "Relu" => v.max(0.0),
+            "Softplus" => softplus(v), "Softsign" => v / (1.0 + v.abs()),
+            _ => fail problem("unsupported recurrent activation '${acts.strings[j]}'"),
+        }
+    }
+    if logistic { sigmoid(v) } else { v.tanh() }
+}
+
+priv fn peephole(a: Vec<view Tensor>, index: u64, state: f64) -> f64 {
+    if a[7].dtype is .Undefined { 0.0 } else { a[7].f[index] * state }
+}
+
+priv fn recurrent(n: Node, a: Vec<view Tensor>) -> Vec<Tensor> fails { Error } {
+    let x = a[0]
+    let w = a[1]
+    let r = a[2]
+    require_float(x)?
+    same_type(x, w)?
+    same_type(x, r)?
+    if x.dims.len() != 3 || w.dims.len() != 3 || r.dims.len() != 3 { fail problem("expected rank-3 X, W and R") }
+    let layout = int_attr(n, "layout", 0)
+    if layout < 0 || layout > 1 { fail problem("invalid recurrent layout") }
+    let batch_first = layout == 1
+    let time = if batch_first { x.dims[1] } else { x.dims[0] }
+    let batch = if batch_first { x.dims[0] } else { x.dims[1] }
+    let features = x.dims[2]
+    let hidden = r.dims[2]
+    let direction = text_attr(n, "direction", "forward")
+    let dirs: u64 = match direction {
+        "bidirectional" => 2, "forward" | "reverse" => 1,
+        _ => fail problem("invalid recurrent direction"),
+    }
+    let lstm = n.op == "LSTM"
+    let gru = n.op == "GRU"
+    let gates: u64 = if lstm { 4 } else if gru { 3 } else { 1 }
+    let rows = gates * hidden
+    if hidden == 0 || int_attr(n, "hidden_size", hidden.to_i64()) != hidden.to_i64() ||
+        w.dims[0] != dirs || r.dims[0] != dirs || w.dims[1] != rows ||
+        w.dims[2] != features || r.dims[1] != rows { fail problem("inconsistent recurrent weights") }
+    if present(n, 3) {
+        same_type(x, a[3])?
+        if a[3].len() != dirs * rows * 2 { fail problem("invalid recurrent bias") }
+    }
+    if present(n, 4) {
+        require_indices(a[4])?
+        if a[4].len() != batch { fail problem("invalid sequence lengths") }
+    }
+    if present(n, 7) {
+        same_type(x, a[7])?
+        if a[7].len() != dirs * 3 * hidden { fail problem("invalid peephole weights") }
+    }
+    let state_shape: Vec<u64> = if batch_first { [batch, dirs, hidden] } else { [dirs, batch, hidden] }
+    let shape: Vec<u64> = if batch_first { [batch, time, dirs, hidden] } else { [time, dirs, batch, hidden] }
+    let y = zeros(x.dtype, move shape)?
+    let h = state_input(x, a[5], state_shape)?
+    let cell = if lstm { state_input(x, a[6], state_shape)? } else { Tensor {} }
+    let linear = int_attr(n, "linear_before_reset", 0) != 0
+    let coupled = int_attr(n, "input_forget", 0) != 0
+    let z = Vec.filled<f64>(rows, 0.0)
+    for d in 0..dirs {
+        let backward = direction == "reverse" || d == 1
+        let act = d * (if lstm { 3 } else if gru { 2 } else { 1 })
+        for b in 0..batch {
+            let length = if present(n, 4) { a[4].i[b] } else { time.to_i64() }
+            if length < 0 || length > time.to_i64() { fail problem("sequence length exceeds time dimension") }
+            let state = (if batch_first { b * dirs + d } else { d * batch + b }) * hidden
+            for step in 0..length.to_u64() {
+                let t = if backward { length.to_u64() - 1 - step } else { step }
+                let src = (if batch_first { b * time + t } else { t * batch + b }) * features
+                let dest = if batch_first { ((b * time + t) * dirs + d) * hidden }
+                    else { ((t * dirs + d) * batch + b) * hidden }
+                // Read the previous hidden state in full before updating it.
+                // GRU rows are Z,R,H. LSTM rows are I,O,F,C.
+                for j in 0..rows {
+                    let row = d * rows + j
+                    let bias = (2 * d) * rows + j
+                    let input = if present(n, 3) { a[3].f[bias] } else { 0.0 }
+                    let rec = if present(n, 3) { a[3].f[bias + rows] } else { 0.0 }
+                    for k in 0..features { input += x.f[src + k] * w.f[row * features + k] }
+                    let candidate = gru && j >= hidden * 2
+                    for k in 0..hidden {
+                        let prev = h.f[state + k]
+                        let reset = if candidate && !linear { z[hidden + k] } else { 1.0 }
+                        rec += prev * reset * r.f[row * hidden + k]
+                    }
+                    if candidate && linear { rec *= z[j - hidden] }
+                    z[j] = if gru && !candidate { gate(n, act, input + rec, true)? } else { input + rec }
+                }
+                for j in 0..hidden {
+                    let index = state + j
+                    let next: f64 = 0.0
+                    if lstm {
+                        let p = d * 3 * hidden + j
+                        let prev = cell.f[index]
+                        let i = gate(n, act, z[j] + peephole(a, p, prev), true)?
+                        let f = if coupled { 1.0 - i } else {
+                            gate(n, act, z[2 * hidden + j] + peephole(a, p + 2 * hidden, prev), true)?
+                        }
+                        let v = f * prev + i * gate(n, act + 1, z[3 * hidden + j], false)?
+                        cell.f[index] = narrow_float(x.dtype, v)
+                        let o = gate(n, act, z[hidden + j] + peephole(a, p + hidden, v), true)?
+                        next = o * gate(n, act + 2, v, false)?
+                    } else if gru {
+                        let proposal = gate(n, act + 1, z[hidden * 2 + j], false)?
+                        next = z[j] * h.f[index] + (1.0 - z[j]) * proposal
+                    } else { next = gate(n, act, z[j], false)? }
+                    h.f[index] = narrow_float(x.dtype, next)
+                    y.f[dest + j] = h.f[index]
+                }
+            }
+        }
+    }
+    [move y, move h, move cell]
+}

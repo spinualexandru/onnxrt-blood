@@ -1,0 +1,156 @@
+namespace onnxrt
+
+// The first 52 labels represent A-Z and a-z. Higher labels represent
+// right-aligned dimensions introduced by an ellipsis.
+priv const LETTERS: u64 = 52
+
+priv fn expand_labels(term: str, length: u64, common: u64) -> Vec<u64> fails { Error } {
+    let labels: Vec<u64> = []
+    let j: u64 = 0
+    let dots = false
+    while j < term.len() {
+        let c = term.byte(j)
+        if c >= 'A' && c <= 'Z' { labels.push((c - 'A').to_u64()) }
+        else if c >= 'a' && c <= 'z' { labels.push(26 + (c - 'a').to_u64()) }
+        else if !dots && c == '.' && j + 2 < term.len() && term.byte(j + 1) == '.' && term.byte(j + 2) == '.' {
+            for k in common - length..common { labels.push(LETTERS + k) }
+            dots = true
+            j += 2
+        } else { fail problem("invalid label in Einsum equation") }
+        j += 1
+    }
+    labels
+}
+
+priv fn einsum(n: Node, a: Vec<view Tensor>) -> Tensor fails { Error } {
+    let equation = text_attr(n, "equation", "").replace(" ", "")
+    let parts = equation.split("->")
+    if parts.is_empty() || parts.len() > 2 { fail problem("invalid Einsum equation") }
+    let terms = parts[0].split(",")
+    if terms.len() != n.inputs.len() { fail problem("equation and operand counts differ") }
+    let lengths: Vec<u64> = []
+    let common: u64 = 0
+    for j in 0..terms.len() {
+        same_type(a[0], a[j])?
+        let term = terms[j]
+        let rank = a[j].dims.len()
+        let ellipsis = term.contains("...")
+        let letters = if ellipsis { term.len() - 3 } else { term.len() }
+        if letters > rank || (!ellipsis && rank != letters) { fail problem("Einsum operand $j rank mismatch") }
+        lengths.push(rank - letters)
+        common = std.num.max(common, rank - letters)
+    }
+    let slots = LETTERS + common
+    let usage = Vec.filled<u64>(slots, 0)
+    let extent = Vec.filled<u64>(slots, 1)
+    let steps: Vec<Vec<u64>> = []
+    for j in 0..terms.len() {
+        let labels = expand_labels(terms[j], lengths[j], common)?
+        let dims = a[j].dims
+        let base = strides(dims)
+        let row = Vec.filled<u64>(slots, 0)
+        let seen: Set<u64> = []
+        for k in 0..labels.len() {
+            let id = labels[k]
+            let d = dims[k]
+            let repeated = !seen.insert(id)
+            if usage[id] > 0 && extent[id] != d && (repeated || (extent[id] != 1 && d != 1)) {
+                fail problem("inconsistent Einsum label dimensions")
+            }
+            usage[id] += 1
+            if d != 1 {
+                extent[id] = d
+                row[id] += base[k]
+            }
+        }
+        steps.push(move row)
+    }
+    let order: Vec<u64> = []
+    if parts.len() == 2 { order = expand_labels(parts[1], common, common)? }
+    else {
+        for j in LETTERS..slots { order.push(j) }
+        for j in 0..LETTERS { if usage[j] == 1 { order.push(j) } }
+    }
+    let shape: Vec<u64> = []
+    let keep: Set<u64> = []
+    for id in order {
+        if usage[id] == 0 || !keep.insert(id) { fail problem("invalid output label") }
+        shape.push(extent[id])
+    }
+    let contracted: Vec<u64> = []
+    for id in 0..slots {
+        if usage[id] != 0 && !keep.contains(id) {
+            order.push(id)
+            contracted.push(extent[id])
+        }
+    }
+    let reductions = count(contracted)?
+    let y = zeros(a[0].dtype, shape.clone())?
+    let shape_all = shape.clone()
+    for d in contracted { shape_all.push(d) }
+    // Linear coordinates traverse all output labels first and contracted
+    // labels last. Repeated labels add strides and select the diagonal.
+    let coords = Vec.filled<u64>(order.len(), 0)
+    let offsets = Vec.filled<u64>(terms.len(), 0)
+    for j in 0..y.len() {
+        for k in 0..reductions {
+            if y.dtype.is_float() {
+                let v: f64 = 1.0
+                for t in 0..terms.len() { v *= a[t].f[offsets[t]] }
+                y.f[j] += v
+            } else {
+                let v: i64 = 1
+                for t in 0..terms.len() { v = v.wrapping_mul(a[t].i[offsets[t]]) }
+                y.i[j] = narrow_int(y.dtype, y.i[j].wrapping_add(v))
+            }
+            let p = order.len()
+            while p > 0 {
+                p -= 1
+                let id = order[p]
+                if coords[p] + 1 < shape_all[p] {
+                    coords[p] += 1
+                    for t in 0..terms.len() { offsets[t] += steps[t][id] }
+                    break
+                }
+                for t in 0..terms.len() { offsets[t] -= coords[p] * steps[t][id] }
+                coords[p] = 0
+            }
+        }
+    }
+    y
+}
+
+priv fn determinant(x: Tensor) -> Tensor fails { Error } {
+    require_float(x)?
+    let r = x.dims.len()
+    if r < 2 || x.dims[r - 2] != x.dims[r - 1] { fail problem("Det expects square matrices") }
+    let size = x.dims[r - 1]
+    let y = zeros(x.dtype, x.dims.slice(0, r - 2))?
+    for b in 0..y.len() {
+        let m = x.f.slice(b * size * size, (b + 1) * size * size)
+        let det: f64 = 1.0
+        for col in 0..size {
+            let pivot = col
+            for row in col + 1..size {
+                if m[row * size + col].abs() > m[pivot * size + col].abs() { pivot = row }
+            }
+            if pivot != col {
+                for j in col..size {
+                    let tmp = m[pivot * size + j]
+                    m[pivot * size + j] = m[col * size + j]
+                    m[col * size + j] = tmp
+                }
+                det = -det
+            }
+            let v = m[col * size + col]
+            det *= v
+            if v == 0.0 { break }
+            for row in col + 1..size {
+                let f = m[row * size + col] / v
+                for j in col + 1..size { m[row * size + j] -= f * m[col * size + j] }
+            }
+        }
+        y.f[b] = det
+    }
+    y
+}

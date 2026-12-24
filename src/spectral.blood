@@ -1,0 +1,173 @@
+/// Fourier operators use separate real and imaginary lanes in the trailing
+/// dimension. The same transform plan serves each batch, frame and channel.
+namespace onnxrt
+
+priv const FULL_TURN: f64 = 6.283185307179586
+
+@derive(Copy)
+priv struct Complex {
+    re: f64 = 0.0
+    im: f64 = 0.0
+}
+
+priv struct Transform {
+    roots: Vec<Complex>
+    factors: Vec<u64>
+}
+
+priv fn fourier_plan(size: u64, inverse: bool) -> Transform {
+    let sign: f64 = if inverse { 1.0 } else { -1.0 }
+    let roots = Vec.with_capacity<Complex>(size)
+    for k in 0..size {
+        let angle = sign * FULL_TURN * k.to_f64() / size.to_f64()
+        roots.push(Complex { re: angle.cos(), im: angle.sin() })
+    }
+    let factors: Vec<u64> = []
+    let len = size
+    let p: u64 = 2
+    while len > 1 {
+        while p * p <= len && len % p != 0 { p += 1 }
+        if p * p > len { p = len }
+        factors.push(p)
+        len /= p
+    }
+    Transform { roots, factors }
+}
+
+// Mixed-radix decimation in time. Transform each residue class, then
+// combine the subtransforms with roots of unity from the top-level plan.
+// Prime lengths use a direct DFT. Scratch space is shared across levels.
+priv fn transform(plan: Transform, src: [Complex], start: u64, stride: u64,
+                  level: u64, mut dst: Vec<Complex>, base: u64, mut work: Vec<Complex>) {
+    if level == plan.factors.len() { dst[base] = src[start]; return }
+    let total = plan.roots.len()
+    let len = total / stride
+    let radix = plan.factors[level]
+    let sub = len / radix
+    for j in 0..radix {
+        transform(plan, src, start + j * stride, stride * radix, level + 1, mut dst, base + j * sub, mut work)
+    }
+    for k in 0..len {
+        let sum = Complex {}
+        for j in 0..radix {
+            let v = dst[base + j * sub + k % sub]
+            let root = plan.roots[k * stride * j % total]
+            sum.re += v.re * root.re - v.im * root.im
+            sum.im += v.re * root.im + v.im * root.re
+        }
+        work[k] = sum
+    }
+    for k in 0..len { dst[base + k] = work[k] }
+}
+
+priv fn fourier(n: Node, a: Vec<view Tensor>) -> Tensor fails { Error } {
+    let x = a[0]
+    require_float(x)?
+    let rank = x.dims.len()
+    let short = n.op == "STFT"
+    if rank < 2 || (short && rank != 3) { fail problem("invalid signal rank") }
+    let components = x.dims[rank - 1]
+    let inverse = int_attr(n, "inverse", 0) != 0
+    let half = int_attr(n, "onesided", bit(short)) != 0
+    if components < 1 || components > 2 || (half && (components != 1 || inverse)) {
+        fail problem("invalid real or complex transform mode")
+    }
+    let axis = if short { 1 } else if n.version < 20 { axis_index(int_attr(n, "axis", 1), rank)? }
+        else if present(n, 2) { axis_index(scalar_int(a[2])?, rank)? } else { rank - 2 }
+    if axis == rank - 1 { fail problem("DFT axis cannot be the complex component dimension") }
+    let width = x.dims[axis]
+    let window = short && present(n, 2)
+    let length = if short {
+        if present(n, 3) { scalar_int(a[3])? } else if window { a[2].len().to_i64() } else { width.to_i64() }
+    } else if present(n, 1) { scalar_int(a[1])? } else { width.to_i64() }
+    if length <= 0 || length > MAX_ELEMENTS.to_i64() { fail problem("invalid transform length") }
+    let size = length.to_u64()
+    let hop = if short { scalar_int(a[1])? } else { 1 }
+    if hop <= 0 || (short && size > width) { fail problem("invalid frame size or step") }
+    if window {
+        same_type(x, a[2])?
+        if a[2].dims.len() != 1 || a[2].len() != size { fail problem("window length differs from frame size") }
+    }
+    let frames = if short { (width - size) / hop.to_u64() + 1 } else { 1 }
+    let bins = if half { size / 2 + 1 } else { size }
+    let shape = x.dims.clone()
+    shape[axis] = bins
+    shape[rank - 1] = 2
+    if short { shape = [x.dims[0], frames, bins, 2] }
+    let y = zeros(x.dtype, move shape)?
+    if y.len() == 0 { return y }
+    let plan = fourier_plan(size, inverse)
+    let line = Vec.filled(size, Complex {})
+    let out = Vec.filled(size, Complex {})
+    let work = Vec.filled(size, Complex {})
+    let inner = product(x.dims.view_of()[axis + 1..rank - 1])
+    let norm = if inverse { 1.0 / length.to_f64() } else { 1.0 }
+    for row in 0..y.len() / 2 / bins {
+        let base = row / inner / frames * width + row % frames * hop.to_u64()
+        for j in 0..std.num.min(width, size) {
+            let src = ((base + j) * inner + row % inner) * components
+            let factor = if window { a[2].f[j] } else { 1.0 }
+            line[j].re = x.f[src] * factor
+            if components == 2 { line[j].im = x.f[src + 1] * factor }
+        }
+        transform(plan, line, 0, 1, 0, mut out, 0, mut work)
+        for j in 0..bins {
+            let dst = ((row / inner * bins + j) * inner + row % inner) * 2
+            y.f[dst] = out[j].re * norm
+            y.f[dst + 1] = out[j].im * norm
+        }
+    }
+    y
+}
+
+priv fn cosine_window(n: Node, input: Tensor) -> Tensor fails { Error } {
+    let len = scalar_int(input)?
+    if len < 1 { fail problem("window size must be positive") }
+    let periodic = int_attr(n, "periodic", 1) != 0
+    let period = if periodic { len } else { len - 1 }
+    let dtype = DType.from_code(int_attr(n, "output_datatype", 1))?
+    let y = zeros(.Double, [len.to_u64()])?
+    for j in 0..y.len() {
+        if period == 0 { y.f[j] = 1.0; continue }
+        let theta = FULL_TURN * j.to_f64() / period.to_f64()
+        y.f[j] = match n.op {
+            "HannWindow" => 0.5 - 0.5 * theta.cos(),
+            "HammingWindow" => (25.0 - 21.0 * theta.cos()) / 46.0,
+            _ => 0.42 - 0.5 * theta.cos() + 0.08 * (theta * 2.0).cos(),
+        }
+    }
+    cast_tensor(y, dtype)?
+}
+
+priv fn mel_weights(n: Node, a: Vec<view Tensor>) -> Tensor fails { Error } {
+    let bands = scalar_int(a[0])?
+    let len = scalar_int(a[1])?
+    let rate = scalar_int(a[2])?.to_f64()
+    if bands < 1 || len < 1 || rate <= 0.0 || a[3].f.len() != 1 || a[4].f.len() != 1 {
+        fail problem("invalid MelWeightMatrix parameters")
+    }
+    let low = a[3].f[0]
+    let high = a[4].f[0]
+    if !(low >= 0.0 && low < high && high <= rate * 0.5) { fail problem("invalid mel frequency range") }
+    let m = bands.to_u64()
+    let bins = len.to_u64() / 2 + 1
+    let y = zeros(.Double, [bins, m])?
+    let dtype = DType.from_code(int_attr(n, "output_datatype", 1))?
+    // The mel scale's common multiplier cancels when interpolating edges.
+    let start = (low / 700.0).log1p()
+    let delta = ((high / 700.0).log1p() - start) / (m + 2).to_f64()
+    let edges: Vec<u64> = []
+    for j in 0..m + 2 {
+        let hz = 700.0 * (start + delta * j.to_f64()).expm1()
+        edges.push(std.num.min(bins - 1, (hz * (len + 1).to_f64() / rate).floor().to_u64()))
+    }
+    for k in 0..m {
+        let left = edges[k]
+        let peak = edges[k + 1]
+        let right = edges[k + 2]
+        y.f[peak * m + k] = 1.0
+        for j in left..peak { y.f[j * m + k] = (j - left).to_f64() / (peak - left).to_f64() }
+        for j in peak..right { y.f[j * m + k] = (right - j).to_f64() / (right - peak).to_f64() }
+    }
+    cast_tensor(y, dtype)?
+}

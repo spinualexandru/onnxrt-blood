@@ -1,0 +1,281 @@
+/// N-dimensional convolution and pooling. The same spatial window table is
+/// reused across channels and batches. -1 is implicit padding, -2 is a
+/// ceil-mode overhang beyond the padded image.
+namespace onnxrt
+
+priv struct Windows {
+    dims: Vec<u64>
+    table: Vec<i64>
+    width: u64
+    size: u64
+}
+
+priv fn spatial_attr(n: Node, key: str, rank: u64, fallback: i64, min: i64) -> Vec<i64> fails { Error } {
+    let v = ints_attr(n, key)
+    if v.is_empty() { return Vec.filled(rank, fallback) }
+    if v.len() != rank { fail problem("wrong number of entries for $key") }
+    for k in v {
+        if k < min || k > MAX_ELEMENTS.to_i64() { fail problem("invalid $key value $k") }
+    }
+    v
+}
+
+priv fn make_windows(n: Node, input: [u64], kernel: [u64], transposed: bool) -> Windows fails { Error } {
+    let rank = input.len()
+    if rank == 0 || kernel.len() != rank { fail problem("invalid spatial rank or kernel shape") }
+    let stride = spatial_attr(n, "strides", rank, 1, 1)?
+    let dilation = spatial_attr(n, "dilations", rank, 1, 1)?
+    let pads = spatial_attr(n, "pads", 2 * rank, 0, 0)?
+    let extra = spatial_attr(n, "output_padding", rank, 0, 0)?
+    let requested = ints_attr(n, "output_shape")
+    if !requested.is_empty() && (!transposed || requested.len() != rank) { fail problem("invalid output_shape") }
+    let policy = text_attr(n, "auto_pad", "NOTSET")
+    let same = policy == "SAME_UPPER" || policy == "SAME_LOWER"
+    if !same && policy != "VALID" && policy != "NOTSET" { fail problem("unknown auto_pad '$policy'") }
+    let ceil = int_attr(n, "ceil_mode", 0) != 0
+    let shape: Vec<u64> = []
+    for j in 0..rank {
+        let d = input[j].to_i64()
+        if d == 0 || kernel[j] == 0 { fail problem("empty spatial axis or kernel") }
+        let extent = (kernel[j].to_i64() - 1) * dilation[j] + 1
+        let step = stride[j]
+        let full = (d - 1) * step + extra[j] + extent
+        if policy == "VALID" { pads[j] = 0; pads[j + rank] = 0 }
+        if same || !requested.is_empty() {
+            let total: i64 = 0
+            if transposed {
+                let target = if requested.is_empty() { d * step } else { requested[j] }
+                if target < 1 || target >= full + step { fail problem("unreachable output_shape") }
+                total = std.num.max(0, full - target)
+            } else {
+                total = std.num.max(0, ((d - 1) / step) * step + extent - d)
+            }
+            pads[j] = if policy == "SAME_UPPER" { total / 2 } else { (total + 1) / 2 }
+            pads[j + rank] = total - pads[j]
+        }
+        let span = d + pads[j] + pads[j + rank] - extent
+        let out: i64 = 0
+        if transposed { out = full - pads[j] - pads[j + rank] }
+        else if ceil {
+            out = (span + step - 1).div_floor(step) + 1
+            if (out - 1) * step >= d + pads[j] { out -= 1 }
+        } else { out = span.div_floor(step) + 1 }
+        if transposed && !requested.is_empty() { out = requested[j] }
+        if out < 0 { fail problem("kernel exceeds padded input") }
+        shape.push(out.to_u64())
+    }
+    let width = count(kernel)?
+    let size = count(shape)?
+    if size * width > MAX_ELEMENTS { fail problem("spatial index table exceeds element limit") }
+    if n.op == "DeformConv" { return Windows { dims: shape, table: [], width, size } }
+    let in_stride = strides(input)
+    let out_stride = strides(shape)
+    let k_stride = strides(kernel)
+    let table = Vec.with_capacity<i64>(size * width)
+    for i in 0..size {
+        for k in 0..width {
+            let pos: i64 = 0
+            let outside: i64 = 0
+            for j in 0..rank {
+                let dest = (i / out_stride[j] % shape[j]).to_i64()
+                let delta = (k / k_stride[j] % kernel[j]).to_i64() * dilation[j]
+                let src = dest * stride[j] - pads[j] + delta
+                if transposed {
+                    src = dest + pads[j] - delta
+                    if src % stride[j] != 0 { outside = -1; break }
+                    src /= stride[j]
+                }
+                if src < -pads[j] || src >= input[j].to_i64() + pads[j + rank] { outside = -2; break }
+                if src < 0 || src >= input[j].to_i64() { outside = -1 }
+                else { pos += src * in_stride[j].to_i64() }
+            }
+            table.push(if outside != 0 { outside } else { pos })
+        }
+    }
+    Windows { dims: shape, table, width, size }
+}
+
+priv fn convolution(n: Node, a: Vec<view Tensor>) -> Tensor fails { Error } {
+    let x = a[0]
+    let w = a[1]
+    require_float(x)?
+    same_type(x, w)?
+    let rank = x.dims.len()
+    if rank < 3 || w.dims.len() != rank { fail problem("expected matching NCHW and weight ranks") }
+    let trans = n.op == "ConvTranspose"
+    let groups = int_attr(n, "group", 1)
+    let channels = x.dims[1]
+    if groups < 1 || groups > channels.to_i64() { fail problem("invalid convolution group count") }
+    let g = groups.to_u64()
+    let filters = if trans { w.dims[1] * g } else { w.dims[0] }
+    if channels % g != 0 || filters == 0 || filters % g != 0 { fail problem("invalid grouped channel sizes") }
+    let cin = channels / g
+    let cout = filters / g
+    if (trans && channels != w.dims[0]) || (!trans && cin != w.dims[1]) {
+        fail problem("input channels do not match weights")
+    }
+    let bias_slot: u64 = if n.op == "DeformConv" { 3 } else { 2 }
+    if present(n, bias_slot) {
+        same_type(x, a[bias_slot])?
+        if a[bias_slot].len() != filters { fail problem("bias must have one value per output channel") }
+    }
+    let kernel = w.dims.slice(2, rank)
+    if attr(n, "kernel_shape").is_some() && dimensions(ints_attr(n, "kernel_shape"))? != kernel {
+        fail problem("kernel_shape differs from weights")
+    }
+    let spatial = x.dims.view_of()[2..rank]
+    let win = make_windows(n, spatial, kernel, trans)?
+    if n.op == "DeformConv" { return deform(n, a, win, cin, cout)? }
+    let pixels = product(spatial)
+    let shape: Vec<u64> = [x.dims[0], filters]
+    for d in win.dims { shape.push(d) }
+    let y = zeros(x.dtype, move shape)?
+    for b in 0..x.dims[0] {
+        for f in 0..filters {
+            let first = f / cout * cin
+            let bias = if present(n, 2) { a[2].f[f] } else { 0.0 }
+            let dst = (b * filters + f) * win.size
+            for j in 0..win.size {
+                let sum = bias
+                for c in 0..cin {
+                    let src = (b * channels + first + c) * pixels
+                    let weight = if trans { ((first + c) * cout + f % cout) * win.width }
+                        else { (f * cin + c) * win.width }
+                    for k in 0..win.width {
+                        let p = win.table[j * win.width + k]
+                        if p >= 0 { sum += x.f[src + p.to_u64()] * w.f[weight + k] }
+                    }
+                }
+                y.f[dst + j] = sum
+            }
+        }
+    }
+    y
+}
+
+priv fn column_index(pos: u64, shape: [u64]) -> u64 {
+    let result: u64 = 0
+    let x = pos
+    let j = shape.len()
+    while j > 0 {
+        j -= 1
+        result = result * shape[j] + x % shape[j]
+        x /= shape[j]
+    }
+    result
+}
+
+priv fn pool(n: Node, x: Tensor) -> Vec<Tensor> fails { Error } {
+    if n.op == "MaxPool" && x.dtype is .Int8 | .UInt8 {
+        let values = pool(n, cast_tensor(x, .Double)?)?
+        let y = cast_tensor(values[0], x.dtype)?
+        values[0] = move y
+        return values
+    }
+    require_float(x)?
+    if x.dims.len() < 3 { fail problem("pooling requires spatial dimensions") }
+    let spatial = x.dims.view_of()[2..x.dims.len()]
+    let kernel = if n.op.starts_with("Global") { spatial.to_vec() } else { dimensions(ints_attr(n, "kernel_shape"))? }
+    let win = make_windows(n, spatial, kernel, false)?
+    let pixels = product(spatial)
+    let shape: Vec<u64> = [x.dims[0], x.dims[1]]
+    for d in win.dims { shape.push(d) }
+    let max_pool = n.op.ends_with("MaxPool")
+    let lp = n.op.ends_with("LpPool")
+    let p = int_attr(n, "p", 2).to_f64()
+    if lp && p <= 0.0 { fail problem("pooling norm must be positive") }
+    let include = int_attr(n, "count_include_pad", 0) != 0
+    let column = int_attr(n, "storage_order", 0) == 1
+    let y = zeros(x.dtype, shape.clone())?
+    let indices = if n.outputs.len() > 1 { zeros(.Int64, move shape)? } else { Tensor {} }
+    for j in 0..y.len() {
+        let base = j / win.size * pixels
+        let start = j % win.size * win.width
+        let acc: f64 = if max_pool { std.f64.NEG_INFINITY } else { 0.0 }
+        let best: u64 = 0
+        let num: u64 = 0
+        for k in 0..win.width {
+            let pos = win.table[start + k]
+            if pos < 0 {
+                if include && pos == -1 { num += 1 }
+                continue
+            }
+            let v = x.f[base + pos.to_u64()]
+            if max_pool {
+                if num == 0 || v > acc { acc = v; best = pos.to_u64() }
+            } else if lp { acc += v.abs().pow(p) }
+            else { acc += v }
+            num += 1
+        }
+        y.f[j] = if max_pool { acc } else if lp { acc.pow(1.0 / p) } else { acc / num.to_f64() }
+        if n.outputs.len() > 1 {
+            indices.i[j] = (base + (if column { column_index(best, spatial) } else { best })).to_i64()
+        }
+    }
+    if n.outputs.len() > 1 { [move y, move indices] } else { [move y] }
+}
+
+priv fn unpool(n: Node, a: Vec<view Tensor>) -> Tensor fails { Error } {
+    let x = a[0]
+    let indices = a[1]
+    require_indices(indices)?
+    let rank = x.dims.len()
+    if rank < 3 || x.dims != indices.dims { fail problem("pool indices do not match input shape") }
+    let shape = x.dims.clone()
+    if present(n, 2) {
+        require_indices(a[2])?
+        shape = dimensions(a[2].i)?
+        if shape.len() != rank || shape[0] != x.dims[0] || shape[1] != x.dims[1] {
+            fail problem("invalid MaxUnpool output shape")
+        }
+    } else {
+        let spatial = rank - 2
+        let kernel = spatial_attr(n, "kernel_shape", spatial, 1, 1)?
+        let stride = spatial_attr(n, "strides", spatial, 1, 1)?
+        let pads = spatial_attr(n, "pads", spatial * 2, 0, 0)?
+        for k in 0..spatial {
+            let d = (x.dims[k + 2].to_i64() - 1) * stride[k] + kernel[k] - pads[k] - pads[spatial + k]
+            if d < 0 { fail problem("negative unpooled dimension") }
+            shape[k + 2] = d.to_u64()
+        }
+    }
+    let y = zeros(x.dtype, move shape)?
+    for j in 0..x.len() {
+        let k = indices.i[j]
+        if k < 0 || k.to_u64() >= y.len() { fail problem("pool index outside output") }
+        copy_at(mut y, k.to_u64(), x, j)
+    }
+    y
+}
+
+// Reverse the window extraction implied by convolution, summing overlaps.
+priv fn col2im(n: Node, a: Vec<view Tensor>) -> Tensor fails { Error } {
+    let x = a[0]
+    require_indices(a[1])?
+    require_indices(a[2])?
+    if x.dims.len() != 3 || a[1].dims.len() != 1 || a[2].dims.len() != 1 || a[1].len() < 2 {
+        fail problem("expected column matrix and two spatial shape vectors")
+    }
+    let image = dimensions(a[1].i)?
+    let kernel = dimensions(a[2].i)?
+    let win = make_windows(n, image, kernel, false)?
+    if x.dims[2] != win.size || x.dims[1] % win.width != 0 { fail problem("invalid column matrix dimensions") }
+    let channels = x.dims[1] / win.width
+    let shape: Vec<u64> = [x.dims[0], channels]
+    for d in image { shape.push(d) }
+    let y = zeros(x.dtype, move shape)?
+    let pixels = product(image)
+    for c in 0..x.dims[0] * channels {
+        for k in 0..win.width {
+            for j in 0..win.size {
+                let at = win.table[j * win.width + k]
+                if at < 0 { continue }
+                let dst = c * pixels + at.to_u64()
+                let src = (c * win.width + k) * win.size + j
+                if x.dtype.is_float() { y.f[dst] += x.f[src] }
+                else { y.i[dst] = narrow_int(x.dtype, y.i[dst].wrapping_add(x.i[src])) }
+            }
+        }
+    }
+    y
+}
