@@ -131,7 +131,15 @@ priv fn convolution(n: Node, a: Vec<view Tensor>) -> Tensor needs { CpuSchedule 
     for d in win.dims { shape.push(d) }
     let y = zeros(x.dtype, move shape)?
     if y.len() == 0 { return y }
-    let spec = ConvPlan { channels, filters, cin, cout, pixels, width: win.width, size: win.size, trans }
+    let pointwise = !trans && win.width == 1 && win.size == pixels
+    // Strides and padding can leave the element count unchanged while
+    // moving pixels. Only bypass the lookup for an identity mapping.
+    if pointwise {
+        for j in 0..pixels {
+            if win.table[j] != j.to_i64() { pointwise = false; break }
+        }
+    }
+    let spec = ConvPlan { channels, filters, cin, cout, pixels, width: win.width, size: win.size, trans, pointwise }
     let bias: [f64] = if present(n, 2) { a[2].floats() } else { x.f.view_of()[0..0] }
     let planes = x.dims[0] * filters
     let dest = y.f.items.slice_mut(0, planes * win.size)
@@ -154,6 +162,7 @@ priv struct ConvPlan {
     width: u64
     size: u64
     trans: bool
+    pointwise: bool
 }
 
 // A worker owns full output planes. Each dot product uses the same
@@ -164,6 +173,18 @@ priv fn conv_planes(s: ConvPlan, x: [f64], w: [f64], bias: [f64], table: [i64], 
         let b = (start + plane) / s.filters
         let first = f / s.cout * s.cin
         let init = if bias.is_empty() { 0.0 } else { bias[f] }
+        if s.pointwise {
+            // A 1x1 filter mixes channels at the same pixel. Traverse
+            // contiguous planes, keeping the channel accumulation order.
+            let dst = plane * s.size
+            for j in 0..s.size { y[dst + j] = init }
+            for c in 0..s.cin {
+                let src = (b * s.channels + first + c) * s.pixels
+                let scale = w[f * s.cin + c]
+                for j in 0..s.size { y[dst + j] += x[src + j] * scale }
+            }
+            continue
+        }
         for j in 0..s.size {
             let sum = init
             for c in 0..s.cin {

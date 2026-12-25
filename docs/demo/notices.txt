@@ -1,9 +1,10 @@
-ONNXRT-BLOOD  /  Handwritten digit demo
+ONNXRT-BLOOD  /  Portrait Press and handwritten digits
 https://github.com/spinualexandru/onnxrt-blood
 
 The visual design takes inspiration from https://blood-lang.org/.
 This is an independent project. The brain illustration is original
-AI-generated artwork. The ten handwriting examples are hand-coded paths.
+AI-generated artwork. The portrait adapts a supplied character reference
+using image generation. The ten handwriting examples are hand-coded paths.
 
 TYPEFACES
 
@@ -14,7 +15,17 @@ The complete notices are included alongside the font files.
 fonts/OpenMono-OFL.txt
 fonts/anton-OFL.txt
 
-MODEL
+PORTRAIT MODEL
+
+selfie.onnx is derived from Google's MediaPipe Selfie Segmentation model
+by Tingbo Hou, Siargey Pisarchyk and Karthik Raveendran (2021).
+Licensed under the Apache License, Version 2.0 (full text below).
+Modified for onnxrt-blood by translating the square TFLite network to
+ONNX opset 15, using NCHW layout and expanding half weights to float32.
+https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/1/selfie_segmenter.tflite
+https://storage.googleapis.com/mediapipe-assets/Model%20Card%20MediaPipe%20Selfie%20Segmentation.pdf
+
+HANDWRITING MODEL
 
 The unmodified mnist-12.onnx file comes from the ONNX Model Zoo.
 https://github.com/onnx/models/tree/c5cae0f1942c8d7727372c7b1f6b485aa39e4421/validated/vision/classification/mnist

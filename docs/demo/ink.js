@@ -1,5 +1,5 @@
 // The static grain and the illustration share a reproducible ink pattern.
-export function printEffects() {
+export function paperGrain() {
   let state = 314;
   function random() {
     state = Math.imul(1664525, state) + 1013904223 >>> 0;
@@ -16,7 +16,11 @@ export function printEffects() {
   }
   noise.putImageData(buffer, 0, 0);
   document.body.style.setProperty("--grain", "url(" + tile.toDataURL() + ")");
+  return random;
+}
 
+export function printEffects() {
+  const random = paperGrain();
   const canvas = document.getElementById("signals");
   const g = canvas.getContext("2d");
   const paths = Array.from({ length: 720 }, () => ({

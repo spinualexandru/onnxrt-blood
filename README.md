@@ -2,9 +2,19 @@
 
 Run `.onnx` and `.ort` models locally from the command line or a [Blood](https://github.com/anomalyco/blood) application. CPU inference runs entirely in Blood. You can also [train a model](#train-a-model), [use the C API or try Vulkan](docs/NATIVE.md). The executable runs without Python or the Microsoft ONNX Runtime library.
 
-**[Try the live handwriting demo](https://spinualexandru.github.io/onnxrt-blood/)** · [Watch the 28-second video](https://spinualexandru.github.io/onnxrt-blood/demo/onnxrt-blood.mp4)
+## Try it in your browser
 
-Draw a digit with a mouse, pen or finger, or choose one of ten examples. Select **Pixels** to see the 28 × 28 image the model reads. The Blood runtime and MNIST model run in your browser using WebAssembly. Your drawing stays on your device.
+**[Open Portrait Press](https://spinualexandru.github.io/onnxrt-blood/portrait/)**
+
+Turn a selfie into a screen print. Start with the Blood character, open a photo or freeze a frame from your camera. A 434 KB model separates the subject from the background. Drag across the image to compare, mix inks and textures, then save a PNG. Choose **Cutout** for a transparent background or **Mask** to see the model’s predictions.
+
+[![Compare the Blood character with a halftone print in Portrait Press](browser/portrait.webp)](https://spinualexandru.github.io/onnxrt-blood/portrait/)
+
+**[Draw a digit](https://spinualexandru.github.io/onnxrt-blood/)** · [Watch the 28-second video](https://spinualexandru.github.io/onnxrt-blood/demo/onnxrt-blood.mp4)
+
+Write a number from 0 to 9 with a mouse, pen or finger, or choose one of ten examples. Select **Pixels** to see the 28 × 28 image the MNIST model reads.
+
+Both demos run Blood locally using WebAssembly. Photos, camera frames and drawings stay on your device.
 
 ## Run your first prediction
 

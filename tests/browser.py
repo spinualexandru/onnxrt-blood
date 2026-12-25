@@ -18,7 +18,9 @@ PAGES = "https://spinualexandru.github.io/onnxrt-blood/"
 def local(route):
     # Exercise relative URLs under a repository subpath without a web server.
     relative = urlparse(route.request.url).path.removeprefix("/onnxrt-blood/")
-    file = (ROOT / (relative or "index.html")).resolve()
+    file = (ROOT / relative).resolve()
+    if file.is_dir():
+        file = (file / "index.html").resolve()
     if not file.is_relative_to(ROOT) or not file.is_file():
         route.fulfill(status=404, body="Missing asset")
     else:
@@ -47,6 +49,10 @@ def observe(page):
           constructor(...args) {
             super(...args);
             this.addEventListener("message", ({data}) => {
+              if (data.mask) {
+                window.framesReceived = (window.framesReceived || 0) + 1;
+                window.portrait = { input: this.input, mask: Array.from(data.mask), ms: data.ms };
+              }
               if (data.scores) window.prediction = {
                 digit: data.digit, ms: data.ms,
                 input: this.input, scores: Array.from(data.scores)
@@ -72,6 +78,8 @@ def verify(browser, live):
     observe(page)
     page.goto(PAGES)
     check_scores(page, 6)
+    assert page.locator("a[href='./portrait/']").count() == 1
+    assert not any(url.endswith("/selfie.onnx") for _, url in requests)
     page.evaluate("document.fonts.ready")
     assert page.evaluate("document.querySelector('.art img').naturalWidth > 0")
     assert all(method == "GET" and url.startswith(PAGES) for method, url in requests), requests
@@ -139,6 +147,121 @@ def verify(browser, live):
     mobile.close()
 
 
+def portrait(browser, live):
+    ctx = browser.new_context(viewport={"width": 1366, "height": 768}, has_touch=True)
+    if not live:
+        ctx.route("**/*", local)
+    errors, requests = [], []
+    ctx.on("request", lambda r: requests.append((r.method, r.url)))
+    page = ctx.new_page()
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    observe(page)
+    # Test the camera lifecycle without requesting access to a real camera.
+    page.add_init_script("""
+        navigator.mediaDevices.getUserMedia = async options => {
+          if (options.audio || window.deny) throw new DOMException("Denied", "NotAllowedError");
+          const canvas = document.createElement('canvas');
+          canvas.width = canvas.height = 512;
+          const paint = () => canvas.getContext("2d").drawImage(document.querySelector("#sample img"), 0, 0, 512, 512);
+          paint();
+          window.media = canvas.captureStream(10);
+          const timer = setInterval(() => media.active ? paint() : clearInterval(timer), 100);
+          return media;
+        };
+    """)
+    page.goto(PAGES + "portrait/")
+    expect(page.locator("#save")).to_be_enabled(timeout=15000)
+    expect(page.locator("#problem")).to_be_hidden()
+    assert all(method == "GET" and url.startswith(PAGES) for method, url in requests)
+    assert not any(url.endswith("mnist-12.onnx") for _, url in requests)
+    assert sum(url.endswith("/selfie.onnx") for _, url in requests) == 1
+    count = len(requests)
+    result = page.evaluate("window.portrait")
+    rgb = np.array(result["input"], np.float32).reshape(1, 3, 256, 256)
+    mask = np.array(result["mask"], np.float32)
+    assert result["ms"] >= 0 and mask.min() >= 0 and mask.max() <= 1
+    assert 0.3 < (mask > .5).mean() < 0.85
+    expected, = reference(ROOT / "demo/selfie.onnx", [rgb])
+    np.testing.assert_allclose(mask, expected.flatten(), atol=1e-4, rtol=1e-4)
+    print("All 65,536 browser mask values match ONNX Runtime")
+
+    def save(name, side):
+        with page.expect_download() as downloading:
+            page.locator("#save").click()
+        item = downloading.value
+        assert item.suggested_filename == "blood-" + name + ".png"
+        data = item.path().read_bytes()
+        assert data.startswith(b"\x89PNG\r\n\x1a\n")
+        assert int.from_bytes(data[16:20], "big") == int.from_bytes(data[20:24], "big") == side
+        return data
+
+    # Comparison must never crop the export or change the processed pixels.
+    initial = save("print", 1024)
+    page.locator("#reveal").press("Home")
+    expect(page.locator("#divider")).to_be_hidden()
+    assert save("print", 1024) == initial
+    page.locator("#compare").click()
+    expect(page.locator("#divider")).to_be_visible()
+    page.locator("[data-view=mask]").click()
+    save("mask", 256)
+    page.locator("[data-view=cutout]").click()
+    save("cutout", 1024)
+    assert page.evaluate("""() => {
+        const c = document.querySelector("#output").getContext('2d');
+        return c.getImageData(10,10,1,1).data[3] === 0 && c.getImageData(512,512,1,1).data[3] === 255;
+    }""")
+    page.locator("[data-print=etching]").click()
+    page.locator("[data-ink=lagoon]").click()
+    page.locator("#exposure").press("ArrowRight")
+    expect(page.locator("#value")).to_have_text("+1")
+    etched = save("print", 1024)
+    page.locator("[data-print=stencil]").click()
+    assert len({initial, etched, save("print", 1024)}) == 3
+    page.locator("#reset").click()
+    assert save("print", 1024) == initial
+    assert page.evaluate("framesReceived") == 1
+
+    page.locator("#file").set_input_files({"name": "bad.png", "mimeType": "image/png", "buffer": b"invalid"})
+    expect(page.locator("#problem")).to_be_visible()
+    page.locator("#file").set_input_files({"name": "local.png", "mimeType": "image/png", "buffer": initial})
+    page.wait_for_function("framesReceived >= 2")
+    page.locator("#sample").click()
+    page.wait_for_function("framesReceived >= 3")
+    page.locator("#capture").click()
+    page.wait_for_function("framesReceived >= 5")
+    expect(page.locator("#capture")).to_contain_text("freeze")
+    page.locator("#capture").click()
+    assert page.evaluate("!media.active")
+    page.evaluate("window.deny = true")
+    page.locator("#capture").click()
+    expect(page.locator("#problem")).to_contain_text("Camera unavailable")
+    expect(page.locator("#save")).to_be_enabled()
+    for width in [320, 390, 768, 834, 1024, 1440]:
+        page.set_viewport_size({"width": width, "height": 844})
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), width
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.locator("[data-view=mask]").tap()
+    expect(page.locator("#save")).to_contain_text("save mask")
+    assert len(requests) == count, requests[count:]
+    assert not errors, errors
+    ctx.close()
+    print("Comparison, three styles, PNG exports, local files, camera, privacy and responsive layout passed")
+
+
+def portrait_retry(browser):
+    context = browser.new_context()
+    context.route("**/*", local)
+    context.route("**/selfie.onnx", lambda r: r.fulfill(status=503, body="offline"), times=1)
+    page = context.new_page()
+    page.goto(PAGES + "portrait/")
+    expect(page.locator("#retry")).to_be_visible()
+    page.locator("#retry").click()
+    expect(page.locator("#save")).to_be_enabled(timeout=15000)
+    expect(page.locator("#problem")).to_be_hidden()
+    print("Portrait model retry passed")
+    context.close()
+
+
 def retry(browser):
     context = browser.new_context()
     context.route("**/*", local)
@@ -161,6 +284,8 @@ if __name__ == "__main__":
     with sync_playwright() as playwright:
         chromium = playwright.chromium.launch()
         verify(chromium, args.live)
+        portrait(chromium, args.live)
         if not args.live:
             retry(chromium)
+            portrait_retry(chromium)
         chromium.close()

@@ -1,4 +1,4 @@
-import { bindClassifier } from "./runtime.js";
+import { bindModel } from "./runtime.js?v=2";
 
 async function file(name) {
   const response = await fetch(new URL(name, import.meta.url));
@@ -7,17 +7,18 @@ async function file(name) {
 }
 
 async function start() {
-  const [wasm, model] = await Promise.all([file("onnxrt.wasm"), file("mnist-12.onnx")]);
+  const portrait = new URL(self.location.href).searchParams.has("portrait");
+  const [wasm, model] = await Promise.all([file("onnxrt.wasm?v=2"), file(portrait ? "selfie.onnx" : "mnist-12.onnx")]);
   const [module, weights] = await Promise.all([
     WebAssembly.instantiateStreaming && wasm.headers.get("Content-Type") === "application/wasm"
       ? WebAssembly.instantiateStreaming(wasm)
       : wasm.arrayBuffer().then(data => WebAssembly.instantiate(data)),
     model.arrayBuffer()
   ]);
-  const classify = bindClassifier(module.instance, new Uint8Array(weights));
+  const run = bindModel(module.instance, new Uint8Array(weights), portrait);
   self.onmessage = ({ data }) => {
-    const { digit, ms, scores } = classify(data.pixels);
-    self.postMessage({ id: data.id, digit, ms, scores }, [scores.buffer]);
+    const result = run(data.pixels);
+    self.postMessage({ id: data.id, ...result }, [(result.mask ?? result.scores).buffer]);
   };
   self.postMessage({ ready: true });
 }

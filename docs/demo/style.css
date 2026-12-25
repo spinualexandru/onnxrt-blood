@@ -358,7 +358,7 @@ dialog #close { padding: .6em; margin-right: -.58em; color: var(--link) }
 @media (max-width: 760px) {
   main { max-width: 490px; padding: 28px 0 30px }
   header { align-items: center }
-  nav { font-size: 13px; width: 100%; padding: 0; justify-content: space-between; order: -1; margin-bottom: 24px }
+  nav { font-size: clamp(11px, 3.2vw, 13px); width: 100%; gap: .6em; padding: 0; justify-content: space-between; order: -1; margin-bottom: 24px }
   h1 { font-size: min(12.1vw, 60px) }
   .intro { font-size: min(3.55vw, 15px); margin-top: 1.3em }
   .bench { grid-template-columns: 100%; margin-top: 28px }
