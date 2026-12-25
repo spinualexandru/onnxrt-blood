@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#090909">
+  <title>Watch both demos — ONNXRT-BLOOD</title>
+  <meta name="description" content="Watch Blood read a handwritten digit and turn a portrait into a screen print. Two ONNX models running in the browser in 36 seconds.">
+  <meta property="og:title" content="ONNXRT-BLOOD — Two models in your browser">
+  <meta property="og:image" content="https://spinualexandru.github.io/onnxrt-blood/watch/poster.jpg">
+  <meta property="og:image:alt" content="A handwritten eight beside a glossy red droplet in headphones, half photo and half halftone print.">
+  <meta property="og:type" content="video.other">
+  <meta property="og:video" content="https://spinualexandru.github.io/onnxrt-blood/demo/showcase.mp4">
+  <meta property="og:video:type" content="video/mp4">
+  <link rel="icon" href="../demo/drop.svg">
+  <link rel="stylesheet" href="../demo/style.css">
+  <link rel="stylesheet" href="./watch.css">
+  <script type="module">
+    import { paperGrain } from "../demo/ink.js?v=2";
+    paperGrain();
+  </script>
+</head>
+<body>
+  <main>
+    <header>
+      <h1><img src="../demo/drop.svg" width="34" height="48" alt=""><span class="sr">ONNXRT-BLOOD</span> DEMO REEL <small>00:36</small></h1>
+      <a href="../demo/showcase.mp4" download="onnxrt-blood-showcase.mp4">download MP4
+        <svg class="icon" viewBox="0 0 18 18" aria-hidden="true"><path d="M9 2v10m-4-4 4 4 4-4M3 12v4h12v-4"/></svg>
+      </a>
+    </header>
+    <video controls playsinline preload="none" poster="./poster.jpg" width="1920" height="1080"
+           aria-label="Handwriting recognition and Portrait Press, 36 seconds" aria-describedby="description">
+      <source src="../demo/showcase.mp4" type="video/mp4">
+      <a href="../demo/showcase.mp4">Watch the MP4</a>
+    </video>
+    <nav aria-label="Try the demos">
+      <a href="../"><span>01</span>draw a digit
+        <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 13 13 3M4 3h9v9"/></svg>
+      </a>
+      <a href="../portrait/"><span>02</span>portrait press
+        <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 13 13 3M4 3h9v9"/></svg>
+      </a>
+    </nav>
+    <details>
+      <summary>video description</summary>
+      <div id="description">
+        <p>Over an electronic beat, a cursor draws an eight. The prediction changes as the second loop closes. The drawing turns into the 28 × 28 pixels the MNIST model reads.</p>
+        <p>A crimson droplet wearing headphones appears against a skyline. A second model makes a 256 × 256 mask. White marks the subject. The background turns transparent, then the character appears in three prints with red, blue and yellow ink.</p>
+        <p>Blood runs both models on your device. The final QR code opens the digit demo, which also links to Portrait Press.</p>
+      </div>
+    </details>
+  </main>
+</body>
+</html>

@@ -1,0 +1,40 @@
+main {
+  width: min(91%, 138vh, 1280px);
+  max-width: none;
+  padding: clamp(18px, 3.5vh, 52px) 0 24px;
+}
+header { align-items: center; margin-bottom: clamp(18px, 3vh, 36px) }
+h1 { filter: none; color: var(--ink); font-size: clamp(24px, 5.2vh, 48px) }
+h1 img { height: .9em; width: auto }
+h1 small { font: .5em/1 Cond, monospace; color: var(--muted); margin-left: .55em }
+video { display: block; width: 100%; height: auto; aspect-ratio: 16 / 9; background: #080808 }
+video:focus-visible, summary:focus-visible { outline: 1px solid var(--link); outline-offset: 4px }
+nav {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: .65em;
+  padding: clamp(15px, 2.6vh, 32px) 0;
+  border-bottom: 1px solid #393538;
+  margin: 0;
+}
+nav a { font: 1.48em/1.5 Cond, monospace; text-transform: uppercase; letter-spacing: .045em; color: var(--ink) }
+nav a span {
+  background: var(--accent);
+  color: var(--paper);
+  font: bold .76em/1.2 OpenMono, monospace;
+  padding: 0 .28em;
+  margin-right: .72em;
+  transform: rotate(-3deg);
+}
+nav .icon, nav a:hover { color: var(--link) }
+details { color: var(--muted); margin-top: 1.1em }
+summary { cursor: pointer; width: fit-content }
+p { margin-top: 1em; max-width: 77ch }
+@media (max-width: 650px) {
+  h1 { font-size: min(7vw, 37px) }
+  header a { font-size: clamp(11px, 3.3vw, 14px) }
+  nav { font-size: clamp(10px, 3.1vw, 16px) }
+  nav a { font-size: 1.36em; letter-spacing: .01em }
+  nav a span { margin-right: .48em }
+}

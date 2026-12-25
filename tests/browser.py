@@ -1,4 +1,4 @@
-"""Run the real Pages demo in Chromium and compare its predictions with ORT."""
+"""Exercise the Pages demos in Chromium and compare their predictions with ORT."""
 import argparse
 import hashlib
 from pathlib import Path
@@ -107,6 +107,7 @@ def verify(browser, live):
     expect(page.locator(".winner")).to_have_count(0)
     page.locator("#about").click()
     expect(page.locator("dialog")).to_be_visible()
+    assert page.locator('dialog a[href="./watch/"]').count() == 1
     page.keyboard.press("Escape")
     expect(page.locator("dialog")).to_be_hidden()
     assert len(requests) == count, requests[count:]
@@ -171,6 +172,7 @@ def portrait(browser, live):
     """)
     page.goto(PAGES + "portrait/")
     expect(page.locator("#save")).to_be_enabled(timeout=15000)
+    assert page.locator('dialog a[href="../watch/"]').count() == 1
     expect(page.locator("#problem")).to_be_hidden()
     assert all(method == "GET" and url.startswith(PAGES) for method, url in requests)
     assert not any(url.endswith("mnist-12.onnx") for _, url in requests)
@@ -242,10 +244,38 @@ def portrait(browser, live):
     page.set_viewport_size({"width": 390, "height": 844})
     page.locator("[data-view=mask]").tap()
     expect(page.locator("#save")).to_contain_text("save mask")
-    assert len(requests) == count, requests[count:]
+    # Chromium can report object URLs for the two local photo reads as
+    # requests on Pages. They never touch the network.
+    for method, url in requests[count:]:
+        assert method == "GET" and urlparse(url).scheme == "blob", (method, url)
     assert not errors, errors
     ctx.close()
     print("Comparison, three styles, PNG exports, local files, camera, privacy and responsive layout passed")
+
+
+def showcase(browser, live):
+    context = browser.new_context()
+    if not live:
+        context.route("**/*", local)
+    page = context.new_page()
+    requests = []
+    page.on("request", lambda r: requests.append(urlparse(r.url).path))
+    page.goto(PAGES + "watch/")
+    page.evaluate("document.fonts.ready")
+    source = page.locator("video source").evaluate("s => s.src")
+    assert source == page.locator("a[download]").evaluate("a => a.href")
+    assert source == PAGES + "demo/showcase.mp4"
+    assert (ROOT / "demo/showcase.mp4").is_file()
+    assert page.locator("nav a").evaluate_all("aa => aa.map(a => a.href)") == [PAGES, PAGES + "portrait/"]
+    page.locator("summary").click()
+    expect(page.locator("#description")).to_be_visible()
+    for width in [320, 390, 844, 1440]:
+        page.set_viewport_size({"width": width, "height": 844})
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), width
+    assert any(p.endswith("/poster.jpg") for p in requests)
+    assert not any(p.endswith((".onnx", ".wasm", ".mp4")) for p in requests)
+    context.close()
+    print("Watch page, on-demand loading and demo links passed")
 
 
 def portrait_retry(browser):
@@ -285,6 +315,7 @@ if __name__ == "__main__":
         chromium = playwright.chromium.launch()
         verify(chromium, args.live)
         portrait(chromium, args.live)
+        showcase(chromium, args.live)
         if not args.live:
             retry(chromium)
             portrait_retry(chromium)

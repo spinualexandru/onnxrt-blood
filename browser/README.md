@@ -1,5 +1,7 @@
 # Browser demos
 
+[Watch both demos in 36 seconds](https://spinualexandru.github.io/onnxrt-blood/watch/). The video uses captures from the live pages, including the changing digit scores, the portrait mask and the three exported prints. The edit adds titles, pointer highlights and an original instrumental track generated with Sound.
+
 ## Portrait Press
 
 [Open Portrait Press](https://spinualexandru.github.io/onnxrt-blood/portrait/). Start with the Blood character or center your head and shoulders in a photo. Camera access starts only on request. **Freeze** keeps the displayed frame and stops the camera. Leaving the tab stops it too.
